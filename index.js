@@ -2235,6 +2235,7 @@ function paginaPanel(claveMensaje) {
     </div>
     <div class="controles">
       <form method="post" action="/panel/toggle"><button class="btn" type="submit">⚡ ENCENDER / APAGAR</button></form>
+      <a class="btn" href="/qr" style="display:inline-block">📱 VINCULAR QR</a>
       <form method="post" action="/logout"><button class="btn btn-rosa" type="submit">SALIR</button></form>
     </div>
   </div>
@@ -2365,10 +2366,48 @@ app.post('/panel/actualizacion', requerirSesion, async (req, res) => {
 
 app.get('/', requerirSesion, (req, res) => res.send(paginaPanel(String(req.query.m || ''))));
 
-app.get('/qr', requerirSesion, (req, res) => {
-  if (!estado.ultimoQR) return res.send('<h2 style="font-family:sans-serif;color:#fff;background:#000;height:100vh;display:flex;align-items:center;justify-content:center">No hay QR pendiente.</h2>');
-  res.send(`<body style="background:#000;display:flex;justify-content:center;align-items:center;height:100vh"><img src="${estado.ultimoQR}" /></body>`);
-});
+function paginaQR() {
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(NOMBRE_BOT)} · Vincular WhatsApp</title>${FUENTES_PANEL}
+<style>${CSS_METAL}
+  body { display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .caja { width: 100%; max-width: 460px; text-align: center; }
+  .caja img.logo { width: 96px; height: 96px; border-radius: 24px; box-shadow: 0 10px 22px rgba(0,0,0,.6); }
+  .caja h1 { font-size: 26px; margin: 12px 0 4px; }
+  .marco { position: relative; width: 280px; height: 280px; margin: 22px auto 16px; padding: 12px; border-radius: 18px; background: #fff; box-shadow: 0 0 0 4px #1a1e24, 0 0 0 5px rgba(255,255,255,.25), 0 0 30px rgba(56,232,255,.35); overflow: hidden; }
+  .marco img { width: 100%; height: 100%; display: block; }
+  .barrido { position: absolute; left: 0; right: 0; height: 3px; background: linear-gradient(90deg, transparent, #38e8ff, transparent); box-shadow: 0 0 12px #38e8ff; animation: bajar 2.4s ease-in-out infinite; }
+  @keyframes bajar { 0% { top: 6%; } 50% { top: 92%; } 100% { top: 6%; } }
+  .estado { font-family: 'Orbitron',sans-serif; font-weight: 700; font-size: 13px; letter-spacing: 2px; margin-bottom: 14px; }
+  ol { text-align: left; margin: 14px auto 18px; max-width: 340px; padding-left: 22px; color: #b9c4d0; line-height: 1.6; }
+  .vacio { padding: 60px 10px; color: #9aa6b3; }
+</style></head><body>
+<div class="placa caja">
+  <img class="logo" src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
+  <h1 class="titulo-cromo">VINCULAR WHATSAPP</h1>
+  <div class="grabado">${escHtml(NOMBRE_BOT)}</div>
+  <div id="marco" class="marco" style="display:none"><img id="qr" alt="QR"><div class="barrido"></div></div>
+  <div id="vacio" class="vacio">Esperando el código QR…</div>
+  <div id="estado" class="estado grabado">GENERANDO CÓDIGO</div>
+  <ol><li>Abre WhatsApp en el teléfono del bot.</li><li>Entra a <b>Dispositivos vinculados</b>.</li><li>Toca <b>Vincular un dispositivo</b> y escanea.</li></ol>
+  <a class="btn" href="/">VOLVER AL PANEL</a>
+</div>
+<script>
+  async function revisar() {
+    try {
+      var r = await fetch('/status', { credentials: 'same-origin' });
+      if (r.status === 401) { location.href = '/login'; return; }
+      var d = await r.json();
+      var marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado');
+      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; }
+      else if (d.qr) { document.getElementById('qr').src = d.qr; marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; }
+      else { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = 'Esperando el código QR…'; est.textContent = 'GENERANDO CÓDIGO'; }
+    } catch (e) {}
+  }
+  setInterval(revisar, 3000); revisar();
+</script></body></html>`;
+}
+
+app.get('/qr', requerirSesion, (req, res) => res.send(paginaQR()));
 
 app.listen(PUERTO, () => console.log(`🌐 Panel web activo en el puerto ${PUERTO}`));
 
