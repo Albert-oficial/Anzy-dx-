@@ -338,7 +338,6 @@ const MODELO_RESPALDO = 'gemini-3.6-flash';
 const MODELO_RESPALDO2 = 'gemini-3.6-flash';
 const MODELO_IMAGEN = 'gemini-2.5-flash-image';
 
-const CODIGO_DUEÑO = limpiarValorEnv(process.env.CODIGO_DUENO); // contraseña de propietario: SOLO por variable de entorno
 const NOMBRE_BOT = 'Shirley AI';
 const CREADOR = 'Albert Drak';
 const VERSION_BOT = '4.0.0';
@@ -354,6 +353,7 @@ const INTEGRANTES_POR_PAGINA = 10;
 
 const COMANDO_LLAMADA_IA = '/shirley';
 const ALIAS_LLAMADA_IA = ['/shirley', '/anzy'];
+const PATRON_CONTIENE_SHIRLEY = /(?:^|\s)\/(?:shirley|anzy)\b/i;
 
 if (!CLAVE_IA_PRINCIPAL) console.log('❌ ALERTA: no se detectó CLAVE_IA_PRINCIPAL.');
 if (URL_DESCARGAS) console.log(`🔍 URL_DESCARGAS configurada: ${URL_DESCARGAS}`);
@@ -505,24 +505,8 @@ function programarRecordatorioGrupo(jidGrupo, milisegundos, texto) { recordatori
 let botActivo = true;
 let sockActivo = null;
 
-const modoJefe = new Map();
 const modoNovia = new Map();
 const modoAmiga = new Map();
-let estiloGlobalExtra = '';
-function esCodigoDueño(texto) { return !!CODIGO_DUEÑO && compararSeguro(String(texto).trim(), CODIGO_DUEÑO); }
-
-// Bloqueo por intentos fallidos de la contraseña de propietario.
-const intentosClaveDueno = new Map();
-function verificarClaveDueno(identidad, texto) {
-  const ahora = Date.now();
-  const reg = intentosClaveDueno.get(identidad) || { fallos: 0, hasta: 0 };
-  if (reg.hasta > ahora) return 'bloqueado';
-  if (esCodigoDueño(texto)) { intentosClaveDueno.delete(identidad); return 'ok'; }
-  reg.fallos++;
-  if (reg.fallos >= 3) { reg.hasta = ahora + 30 * 60 * 1000; reg.fallos = 0; }
-  intentosClaveDueno.set(identidad, reg);
-  return reg.hasta > ahora ? 'bloqueado' : 'mal';
-}
 
 // 🔧 IMPORTANTE: claveModo ahora espera recibir una IDENTIDAD YA RESUELTA
 // (un número real, calculado con resolverNumeroReal) en vez del JID crudo
@@ -568,7 +552,6 @@ async function generarRespuestaIA(prompt, notasExtra, jidChat, identidadModo) {
   const clave = claveModo(jidChat, identidadModo);
   if (modoNovia.get(clave)) reglasFinales += REGLAS_MODO_NOVIA;
   else if (modoAmiga.get(clave)) reglasFinales += REGLAS_MODO_AMIGA;
-  if (estiloGlobalExtra) reglasFinales += `\n\n🔧 DIRECTIVA GLOBAL: ${estiloGlobalExtra}`;
   if (notasExtra) reglasFinales += `\n\nCONTEXTO ADICIONAL: ${notasExtra}`;
   if (cuotaCasiAgotada()) reglasFinales += `\n\n⚠️ Casi al límite del día — sé más breve.`;
 
@@ -1035,7 +1018,6 @@ async function resolverNumeroReal(sock, jidChat, jidObjetivo) {
 
 function esPropietario(numero) { return numero === TU_NUMERO; }
 const propietariosVerificados = new Set();
-const pendientesPropietario = new Map();
 
 function esPropietarioEfectivo(jid) { if (!jid) return false; const numero = extraerNumero(jid); return esPropietario(numero) || propietariosVerificados.has(numero); }
 
@@ -1135,9 +1117,7 @@ async function githubGuardarPropietarios(lista) {
 async function inicializarNubePropietarios() {
   if (!GITHUB_TOKEN || !GITHUB_REPO) { console.log('⚠️ Sin GitHub configurado — /propietario no persistirá entre reinicios.'); return; }
   try {
-    const nube = await githubLeerPropietarios();
-    if (Array.isArray(nube)) { nube.forEach(n => propietariosVerificados.add(n)); console.log('☁️ Propietarios verificados cargados desde GitHub.'); }
-    else { await githubGuardarPropietarios([...propietariosVerificados]); console.log('🆕 Archivo de propietarios creado en GitHub.'); }
+    // Modo propietario por contraseña eliminado: ya no se cargan propietarios extra.
   } catch (err) { console.log('⚠️ No se pudo conectar con GitHub (propietarios):', err.message); }
 }
 
@@ -1544,16 +1524,6 @@ function generarTextoInfo() {
 
 const TEXTO_CREADOR = `💖 Fui creada con mucho cariño por *${CREADOR}*. ¡Gracias por todo! 🙌✨`;
 
-async function procesarComandoJefe(sock, remitente, texto) {
-  const t = texto.toLowerCase().trim();
-  if (t === 'salir' || t.includes('modo normal')) { modoJefe.delete(remitente); await sock.sendMessage(remitente, { text: 'Listo jefe, cerré el menú 🙌' }); return; }
-  if (t.includes('informe') || t.includes('estado')) { const uptimeH = ((Date.now() - estado.inicio) / 3600000).toFixed(1); await sock.sendMessage(remitente, { text: `📊 Conectada: ${estado.conectado ? 'Sí' : 'No'}\nBot activo: ${botActivo ? 'Sí' : 'No'}\nUptime: ${uptimeH}h\nRecibidos: ${estado.mensajesRecibidos}\nEnviados: ${estado.mensajesEnviados}\nCuota IA: ${contadorCuota.usados}/${LIMITE_DIARIO_ESTIMADO}` }); return; }
-  if (t.includes('apaga')) { botActivo = false; await sock.sendMessage(remitente, { text: '🔴 Bot apagado.' }); return; }
-  if (t.includes('enciende') || t.includes('activa')) { botActivo = true; await sock.sendMessage(remitente, { text: '🟢 Bot encendido.' }); return; }
-  if (t.includes('restaura')) { estiloGlobalExtra = ''; await sock.sendMessage(remitente, { text: '✅ Volví a mi forma original.' }); return; }
-  estiloGlobalExtra = texto.trim();
-  await sock.sendMessage(remitente, { text: `✅ Actualicé mi forma de expresarme:\n"${estiloGlobalExtra}"` });
-}
 
 async function generarAnuncioActualizacionIA(mejorasTexto) {
   const prompt = `Escribe un anuncio corto, emocionante y cálido (tono femenino) avisando que el bot ${NOMBRE_BOT} entrará en mantenimiento para traer estas mejoras: ${mejorasTexto || 'mejoras generales de rendimiento y nuevas funciones'}. No agregues firma ni versión al final, eso se agrega aparte. Máximo 5 líneas.`;
@@ -1606,10 +1576,6 @@ async function manejarComandosGenerales(sock, jidChat, jidUsuario, texto, mencio
       return true;
     }
     case '/movimiento': case '/movimientos': if (!esGrupo) { await sock.sendMessage(jidChat, { text: 'Solo funciona dentro de un grupo.' }); return true; } await comandoMovimientos(sock, jidChat, jidUsuario, resto.join(' ')); return true;
-    case '/propietario':
-      if (!CODIGO_DUEÑO) { await sock.sendMessage(jidChat, { text: 'La verificación por contraseña no está configurada.' }); return true; }
-      if (esGrupo) { await sock.sendMessage(jidChat, { text: '🔐 Por seguridad, la contraseña de propietario solo se escribe por privado. Escríbeme /propietario en un chat privado.' }); return true; }
-      pendientesPropietario.set(clavePendientePropietario, Date.now()); await sock.sendMessage(jidChat, { text: '🔐 Escribe la contraseña de propietario (tienes 2 minutos):' }); return true;
     case '/silencio': {
       if (!(await tienePermisoClan(sock, jidChat, jidUsuario))) { await sock.sendMessage(jidChat, { text: 'Solo las admins o el propietario 🚫' }); return true; }
       if (!mencionados.length) { await sock.sendMessage(jidChat, { text: 'Menciona a quién silenciar.' }); return true; }
@@ -1690,17 +1656,6 @@ async function procesarMensajeGrupo(sock, msg, identificadoresBot) {
   if (esNumeroIgnorado(jidUsuario)) return;
   registrarNombreConocido(jidUsuario, msg.pushName);
 
-  const clavePendientePropietario = `${jidGrupo}:${jidUsuario}`;
-  if (pendientesPropietario.has(clavePendientePropietario)) {
-    pendientesPropietario.delete(clavePendientePropietario);
-    if (verificarClaveDueno(extraerNumero(jidUsuario), texto) === 'ok') {
-      const numeroReal = await resolverNumeroReal(sock, jidGrupo, jidUsuario);
-      if (numeroReal) { propietariosVerificados.add(numeroReal); guardarPropietariosEnNube(); }
-      await sock.sendMessage(jidGrupo, { text: '👑 Contraseña correcta. Te reconozco como propietaria/o del bot.' });
-    } else { await sock.sendMessage(jidGrupo, { text: '❌ Contraseña incorrecta o demasiados intentos. Inténtalo más tarde.' }); }
-    return;
-  }
-
   registrarMensajeGrupo(jidGrupo, jidUsuario);
 
   if (/^\/comando\s+(?:shirley|anzy)$/i.test(texto)) { await sock.sendMessage(jidGrupo, { text: TEXTO_AYUDA }); return; }
@@ -1720,7 +1675,7 @@ async function procesarMensajeGrupo(sock, msg, identificadoresBot) {
   const mencionados = msg.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
   if (await manejarComandosClanUniversal(sock, jidGrupo, jidUsuario, texto, mencionados, msg)) return;
 
-  try { const manejado = await manejarComandosGenerales(sock, jidGrupo, jidUsuario, texto, mencionados, true, clavePendientePropietario); if (manejado) return; }
+  try { const manejado = await manejarComandosGenerales(sock, jidGrupo, jidUsuario, texto, mencionados, true, null); if (manejado) return; }
   catch (err) { console.log('❌ Error en comando:', err.message); return; }
 
   if (!debeResponderIA(texto, msg, identificadoresBot)) return;
@@ -1845,13 +1800,6 @@ async function iniciarBot() {
         if (esNumeroIgnorado(remitente)) return;
         registrarNombreConocido(remitente, msg.pushName);
 
-        if (pendientesPropietario.has(remitente) && Date.now() - pendientesPropietario.get(remitente) < 120000) {
-          pendientesPropietario.delete(remitente);
-          if (verificarClaveDueno(extraerNumero(remitente), textoPersonal) === 'ok') { propietariosVerificados.add(extraerNumero(remitente)); guardarPropietariosEnNube(); await sock.sendMessage(remitente, { text: '👑 Contraseña correcta. Te reconozco como propietaria/o.' }); }
-          else await sock.sendMessage(remitente, { text: '❌ Contraseña incorrecta o demasiados intentos. Inténtalo más tarde.' });
-          return;
-        }
-
         if (!textoPersonal) return;
 
         if (/^\/comando\s+(?:shirley|anzy)$/i.test(textoPersonal)) { await sock.sendMessage(remitente, { text: TEXTO_AYUDA }); return; }
@@ -1865,14 +1813,12 @@ async function iniciarBot() {
 
         if (await manejarComandosClanUniversal(sock, remitente, remitente, textoPersonal, [], msg)) return;
 
-        if (esPropietarioEfectivo(remitente) && esCodigoDueño(textoPersonal)) { modoJefe.set(remitente, true); await sock.sendMessage(remitente, { text: `🔐 Menú activado, jefe.\n\ninforme · apagar · encender · restaura · salir` }); return; }
-        if (modoJefe.get(remitente)) { await procesarComandoJefe(sock, remitente, textoPersonal); return; }
 
         try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
 
-        if (debeResponderIA(textoPersonal, msg, IDENTIFICADORES_BOT_CACHE)) {
+        if (PATRON_CONTIENE_SHIRLEY.test(textoPersonal) || debeResponderIA(textoPersonal, msg, IDENTIFICADORES_BOT_CACHE)) {
           if (!permitir(`ia:${extraerNumero(remitente)}`, 12, 60000)) return;
-          const consultaSinMencion = textoPersonal.replace(/^\/\S*\s*/, '').trim() || textoPersonal;
+          const consultaSinMencion = textoPersonal.replace(/(?:^|\s)\/(?:shirley|anzy)\b/gi, ' ').replace(/\s+/g, ' ').trim() || 'Hola';
           // 🔧 En privado la identidad es simplemente el número de quien
           // escribe — no hace falta resolver contra metadata de grupo.
           const identidadModo = extraerNumero(remitente);
@@ -1939,7 +1885,6 @@ const LISTA_COMANDOS_PANEL = [
   { cat: '🎉 Utilidades', items: [['/frase', 'Frase random'], ['/perfil @user', 'Actividad en el grupo'], ['/feedback <mensaje>', 'Envía tu opinión o sugerencia']] },
   { cat: '👑 Admin (grupo)', items: [['/promover @user', 'Lo hace admin'], ['/degradar @user', 'Le quita admin'], ['/todos <msj>', 'Etiqueta a todos'], ['/cerrar · /abrir', 'Controla quién escribe'], ['/recordatorio <n>S/M/H <texto>', 'Aviso al grupo'], ['/ranking', 'Top de más activas']] },
   { cat: '👑 SOLO PROPIETARIO (oculto del chat)', items: [
-    ['/propietario', 'Verifica con contraseña (persiste en GitHub)'],
     ['/nombreff · /numeroff · /idff · /apodoff', 'Registro paso a paso'],
     ['/fotoff <código>', 'Guarda foto'], ['/eliminar foto <código>', 'Quita solo la foto'],
     ['/clan agregar/quitar/ver', 'Gestión del clan'], ['/eliminar <código>', 'Elimina integrante'],
@@ -1955,7 +1900,7 @@ const LISTA_COMANDOS_PANEL = [
 ];
 
 function generarHtmlComandos() {
-  return LISTA_COMANDOS_PANEL.map(grupo => `
+  return LISTA_COMANDOS_PANEL.filter(grupo => !/PROPIETARIO/i.test(grupo.cat)).map(grupo => `
     <div class="cat-titulo">${grupo.cat}</div>
     <div class="cmd-grid">${grupo.items.map(([nombre, desc]) => `<div class="cmd-card"><div class="cmd-nombre">${nombre}</div><div class="cmd-desc">${desc}</div></div>`).join('')}</div>
   `).join('');
@@ -2080,31 +2025,11 @@ const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" 
 `;
 
 // ═══════════════════════════ PANEL WEB (protegido) ═══════════════════════════
+// ═══════════════════════════ PÁGINA WEB (pública, sin clave) ═══════════════════════════
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-const PANEL_CLAVE_ENV = limpiarValorEnv(process.env.PANEL_CLAVE);
-const PANEL_CLAVE = PANEL_CLAVE_ENV || crypto.randomBytes(9).toString('base64url');
-if (!PANEL_CLAVE_ENV) console.log(`🔐 PANEL_CLAVE no está configurada. Clave TEMPORAL de esta ejecución: ${PANEL_CLAVE} — define PANEL_CLAVE en tus variables de entorno para fijarla.`);
-
-const NOMBRE_COOKIE = 'shirley_sid';
-const DURACION_SESION_MS = 12 * 60 * 60 * 1000;
-const sesionesPanel = new Map();
-setInterval(() => { const ahora = Date.now(); for (const [t, exp] of sesionesPanel) if (exp < ahora) sesionesPanel.delete(t); }, 10 * 60 * 1000).unref();
-
-function leerCookie(req, nombre) {
-  const crudo = req.headers.cookie || '';
-  for (const parte of crudo.split(';')) { const [k, ...v] = parte.trim().split('='); if (k === nombre) return v.join('='); }
-  return null;
-}
-function haySesion(req) { const t = leerCookie(req, NOMBRE_COOKIE); const exp = t && sesionesPanel.get(t); return !!exp && exp > Date.now(); }
-function origenValido(req) { const o = req.headers.origin; if (!o) return true; try { return new URL(o).host === req.headers.host; } catch { return false; } }
-function requerirSesion(req, res, next) {
-  if (haySesion(req)) return next();
-  if (req.path === '/status') return res.status(401).json({ error: 'no autorizado' });
-  return res.redirect('/login');
-}
 function escHtml(t) { return String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
 app.use((req, res, next) => {
@@ -2112,10 +2037,9 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'");
   next();
 });
-app.use(express.urlencoded({ extended: false, limit: '4kb' }));
 
 const FUENTES_PANEL = '<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">';
 const TEXTURA_ACERO = "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9 0.012' numOctaves='3' seed='7'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.55 0'/></filter><rect width='300' height='300' filter='url(%23n)' opacity='0.55'/></svg>\")";
@@ -2159,88 +2083,46 @@ const CSS_METAL = `
   input:focus, textarea:focus { box-shadow: inset 0 3px 8px rgba(0,0,0,.8), 0 0 0 2px rgba(56,232,255,.45); }
 `;
 
-function paginaLogin(error) {
-  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(NOMBRE_BOT)} · Acceso</title>${FUENTES_PANEL}
-<style>${CSS_METAL}
-  body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-  .caja { width: 100%; max-width: 400px; text-align: center; }
-  .caja img { width: 150px; height: 150px; border-radius: 34px; box-shadow: 0 14px 30px rgba(0,0,0,.6); }
-  .caja h1 { font-size: 30px; margin: 14px 0 4px; }
-  .caja form { margin-top: 22px; display: grid; gap: 14px; }
-  .error { color: #ff8fb8; font-weight: 700; margin-top: 14px; }
-</style></head><body>
-<div class="placa caja">
-  <img src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
-  <h1 class="titulo-cromo">${escHtml(NOMBRE_BOT.toUpperCase())}</h1>
-  <div class="grabado">Acceso restringido</div>
-  <form method="post" action="/login" autocomplete="off">
-    <input type="password" name="clave" placeholder="Clave del panel" required autofocus maxlength="128">
-    <button class="btn" type="submit">ENTRAR</button>
-  </form>
-  ${error ? `<div class="error">${escHtml(error)}</div>` : ''}
-</div></body></html>`;
-}
 
-const MENSAJES_PANEL = { anuncio: '📡 Anuncio enviado a los grupos.', espera: '⏳ Espera unos minutos antes de enviar otro anuncio.', vacio: '✍️ El bot no está conectado todavía.', toggle: '⚡ Estado del bot actualizado.' };
 
-function paginaPanel(claveMensaje) {
-  const mensaje = MENSAJES_PANEL[claveMensaje] || '';
-  return `<!DOCTYPE html>
-<html lang="es"><head><meta charset="UTF-8"><title>${escHtml(NOMBRE_BOT)} · Panel</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">${FUENTES_PANEL}
-<style>${CSS_METAL}
-  .pagina { max-width: 980px; margin: 0 auto; padding: 34px 18px 60px; display: grid; gap: 22px; }
-  .cabecera { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
-  .cabecera img { width: 128px; height: 128px; border-radius: 30px; box-shadow: 0 12px 26px rgba(0,0,0,.6); }
-  .cabecera h1 { font-size: clamp(30px, 6vw, 54px); line-height: 1; }
-  .led-fila { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+const CSS_INICIO = `
+  body { display: flex; justify-content: center; }
+  .pagina { width: 100%; max-width: 900px; padding: 34px 18px 60px; display: grid; gap: 22px; }
+  .portada { text-align: center; padding: 34px 22px 30px; }
+  .portada img.hero { width: min(300px, 72vw); height: auto; border-radius: 15%; box-shadow: 0 20px 44px rgba(0,0,0,.65), 0 0 60px rgba(56,232,255,.12); }
+  .portada h1 { font-size: clamp(30px, 7vw, 52px); line-height: 1; margin: 22px 0 6px; }
+  .led-fila { display: inline-flex; align-items: center; gap: 12px; margin: 14px 0 24px; }
   .led { width: 16px; height: 16px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff 0 8%, #6b7480 30%, #2a3037 100%); box-shadow: inset 0 -2px 3px rgba(0,0,0,.6), 0 0 0 3px #1a1e24, 0 0 0 4px rgba(255,255,255,.15); flex: none; }
   .led.on { background: radial-gradient(circle at 35% 30%, #eaffff 0 10%, #38e8ff 35%, #0a7f95 100%); box-shadow: 0 0 14px #38e8ff, 0 0 30px rgba(56,232,255,.6), 0 0 0 3px #1a1e24, 0 0 0 4px rgba(255,255,255,.15); animation: parpadeo 2.4s ease-in-out infinite; }
-  .led.pausa { background: radial-gradient(circle at 35% 30%, #fff1d6 0 10%, #ffb23d 35%, #8a5200 100%); box-shadow: 0 0 12px rgba(255,178,61,.7), 0 0 0 3px #1a1e24, 0 0 0 4px rgba(255,255,255,.15); }
   @keyframes parpadeo { 0%,100% { opacity: 1; } 50% { opacity: .65; } }
-  #estadoTxt { font-family: 'Orbitron',sans-serif; font-weight: 700; font-size: 14px; letter-spacing: 2px; }
-  .controles { display: flex; gap: 12px; flex-wrap: wrap; margin-left: auto; }
-  .controles form { display: inline; }
+  .btn-vincular { display: inline-block; font-size: 16px; padding: 18px 44px; border-radius: 14px; letter-spacing: 3px; background: linear-gradient(180deg,#58e6ff 0%,#1ca6c4 48%,#0e7f99 52%,#16a0bd 100%); color: #031318; text-shadow: 0 1px 0 rgba(255,255,255,.4); box-shadow: inset 0 1px 0 rgba(255,255,255,.6), inset 0 -3px 5px rgba(0,0,0,.35), 0 8px 18px rgba(0,0,0,.5), 0 0 28px rgba(56,232,255,.35); }
+  .btn-vincular:hover { filter: brightness(1.12); }
   .visor-fila { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 16px; }
-  .visor { text-align: center; padding: 16px 6px 12px; border-radius: 12px; border: 1px solid rgba(0,0,0,.8);
-    background: linear-gradient(180deg, rgba(255,255,255,.07) 0%, transparent 38%), linear-gradient(180deg,#05080b,#0d1318);
-    box-shadow: inset 0 4px 12px rgba(0,0,0,.9), inset 0 -1px 0 rgba(255,255,255,.08), 0 1px 0 rgba(255,255,255,.18); }
-  .visor .num { font-family: 'Orbitron',sans-serif; font-weight: 900; font-size: clamp(30px, 7vw, 54px); color: #8ff3ff; text-shadow: 0 0 10px rgba(56,232,255,.85), 0 0 26px rgba(56,232,255,.4); font-variant-numeric: tabular-nums; }
+  .visor { text-align: center; padding: 16px 6px 12px; border-radius: 12px; border: 1px solid rgba(0,0,0,.8); background: linear-gradient(180deg, rgba(255,255,255,.07) 0%, transparent 38%), linear-gradient(180deg,#05080b,#0d1318); box-shadow: inset 0 4px 12px rgba(0,0,0,.9), inset 0 -1px 0 rgba(255,255,255,.08), 0 1px 0 rgba(255,255,255,.18); }
+  .visor .num { font-family: 'Orbitron',sans-serif; font-weight: 900; font-size: clamp(28px, 7vw, 50px); color: #8ff3ff; text-shadow: 0 0 10px rgba(56,232,255,.85), 0 0 26px rgba(56,232,255,.4); font-variant-numeric: tabular-nums; }
   .visor .et { margin-top: 6px; }
-  .rejilla { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-top: 16px; }
-  .dato { padding: 16px; border-radius: 12px; text-align: center; border: 1px solid rgba(0,0,0,.7); background: linear-gradient(180deg,#232930,#171b21); box-shadow: inset 0 1px 0 rgba(255,255,255,.14), inset 0 -2px 6px rgba(0,0,0,.5); }
-  .dato .valor { font-family: 'Orbitron',sans-serif; font-weight: 700; font-size: 26px; background: var(--cromo); -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .canal { height: 20px; border-radius: 12px; margin-top: 14px; overflow: hidden; border: 1px solid rgba(0,0,0,.8); background: #07090c; box-shadow: inset 0 3px 8px rgba(0,0,0,.9), 0 1px 0 rgba(255,255,255,.16); }
-  .relleno { height: 100%; width: 0%; border-radius: 12px; background: linear-gradient(180deg,#bff6ff 0%,#38e8ff 40%,#1788a0 100%); box-shadow: 0 0 14px rgba(56,232,255,.7); transition: width .6s ease; }
-  .aviso { text-align: center; font-weight: 700; padding: 12px; border-radius: 10px; background: rgba(56,232,255,.08); border: 1px solid rgba(56,232,255,.35); }
-  .cat { margin: 22px 0 10px; font-family: 'Orbitron',sans-serif; font-size: 13px; letter-spacing: 2px; color: #c4ceda; text-shadow: 0 1px 0 rgba(0,0,0,.8); }
-  .cmds { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
-  .cmd-card { padding: 10px 14px; border-radius: 10px; border: 1px solid rgba(0,0,0,.7); background: linear-gradient(180deg,#242a31,#181c22); box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 2px 4px rgba(0,0,0,.4); }
-  .cmd-nombre { font-family: 'Orbitron',sans-serif; font-size: 12px; color: #8ff3ff; letter-spacing: 1px; }
-  .cmd-desc { font-size: 14px; color: var(--tenue); margin-top: 3px; }
   .cat-titulo { margin: 22px 0 10px; font-family: 'Orbitron',sans-serif; font-size: 13px; letter-spacing: 2px; color: #c4ceda; text-shadow: 0 1px 0 rgba(0,0,0,.8); }
   .cmd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
-  #qrCaja { display: none; text-align: center; }
-  #qrCaja img { max-width: 260px; width: 100%; border-radius: 14px; background: #fff; padding: 10px; margin-top: 12px; }
-  .pie { text-align: center; }
-  @media (max-width: 560px) { .visor-fila { gap: 8px; } .cabecera img { width: 96px; height: 96px; } }
-</style></head>
+  .cmd-card { padding: 10px 14px; border-radius: 10px; border: 1px solid rgba(0,0,0,.7); background: linear-gradient(180deg,#242a31,#181c22); box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 2px 4px rgba(0,0,0,.4); }
+  .cmd-nombre { font-family: 'Orbitron',sans-serif; font-size: 12px; color: #8ff3ff; letter-spacing: 1px; }
+  .cmd-desc { font-size: 14px; color: #8d99a6; margin-top: 3px; }
+  .pie { text-align: center; color: #6f7b88; font-size: 13px; }
+  @media (max-width: 560px) { .visor-fila { gap: 8px; } }
+`;
+
+function paginaInicio() {
+  return `<!DOCTYPE html>
+<html lang="es"><head><meta charset="UTF-8"><title>${escHtml(NOMBRE_BOT)}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">${FUENTES_PANEL}
+<style>${CSS_METAL}${CSS_INICIO}</style></head>
 <body><div class="pagina">
 
-  <div class="placa cabecera">
-    <img src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
-    <div>
-      <h1 class="titulo-cromo">${escHtml(NOMBRE_BOT.toUpperCase())}</h1>
-      <div class="led-fila"><span class="led" id="led"></span><span id="estadoTxt" class="grabado">CARGANDO…</span></div>
-    </div>
-    <div class="controles">
-      <form method="post" action="/panel/toggle"><button class="btn" type="submit">⚡ ENCENDER / APAGAR</button></form>
-      <a class="btn" href="/qr" style="display:inline-block">📱 VINCULAR QR</a>
-      <form method="post" action="/logout"><button class="btn btn-rosa" type="submit">SALIR</button></form>
-    </div>
+  <div class="placa portada">
+    <img class="hero" src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
+    <h1 class="titulo-cromo">${escHtml(NOMBRE_BOT.toUpperCase())}</h1>
+    <div class="led-fila"><span class="led" id="led"></span><span id="estadoTxt" class="grabado">CARGANDO…</span></div>
+    <div><a class="btn btn-vincular" href="/qr">📱 VINCULAR</a></div>
   </div>
-
-  ${mensaje ? `<div class="aviso">${escHtml(mensaje)}</div>` : ''}
 
   <div class="placa">
     <div class="grabado">Tiempo activo</div>
@@ -2253,38 +2135,14 @@ function paginaPanel(claveMensaje) {
   </div>
 
   <div class="placa">
-    <div class="grabado">Actividad</div>
-    <div class="rejilla">
-      <div class="dato"><div class="valor" id="msgIn">0</div><div class="grabado">Recibidos</div></div>
-      <div class="dato"><div class="valor" id="msgOut">0</div><div class="grabado">Enviados</div></div>
-      <div class="dato"><div class="valor" id="reint">0</div><div class="grabado">Reconexiones</div></div>
-      <div class="dato"><div class="valor" id="ver">–</div><div class="grabado">Versión</div></div>
-    </div>
-    <div class="grabado" style="margin-top:22px">Cuota de IA hoy · <span id="cuotaTexto">0 / 0</span></div>
-    <div class="canal"><div class="relleno" id="cuotaBarra"></div></div>
-  </div>
-
-  <div class="placa" id="qrCaja">
-    <div class="grabado">Vincular WhatsApp · escanea el código</div>
-    <img id="qrImg" alt="QR de WhatsApp">
-  </div>
-
-  <div class="placa">
-    <div class="grabado">Avisar actualización a todos los grupos</div>
-    <form method="post" action="/panel/actualizacion" style="margin-top:14px; display:grid; gap:12px">
-      <textarea name="mejoras" rows="2" maxlength="300" placeholder="Mejoras que traerá la actualización (opcional)"></textarea>
-      <div><button class="btn" type="submit">🛠️ ENVIAR AVISO</button></div>
-    </form>
-  </div>
-
-  <div class="placa">
     <div class="grabado">Comandos disponibles</div>
     ${generarHtmlComandos()}
   </div>
 
+  <div class="pie">${escHtml(NOMBRE_BOT)} · v${escHtml(VERSION_BOT)}</div>
 </div>
 <script>
-  var base = 0, tomadoEn = Date.now(), conectado = false;
+  var base = 0, tomadoEn = Date.now();
   function dos(n) { return (n < 10 ? '0' : '') + n; }
   function pintarTiempo() {
     var seg = Math.max(0, base + Math.floor((Date.now() - tomadoEn) / 1000));
@@ -2295,76 +2153,16 @@ function paginaPanel(claveMensaje) {
   }
   async function actualizar() {
     try {
-      var r = await fetch('/status', { credentials: 'same-origin' });
-      if (r.status === 401) { location.href = '/login'; return; }
-      var d = await r.json();
+      var d = await (await fetch('/status')).json();
       base = d.uptimeSegundos; tomadoEn = Date.now();
-      var led = document.getElementById('led');
-      led.className = 'led' + (d.conectado ? (d.botActivo ? ' on' : ' pausa') : '');
-      document.getElementById('estadoTxt').textContent = (d.conectado ? (d.botActivo ? 'CONECTADA' : 'CONECTADA · BOT EN PAUSA') : 'DESCONECTADA');
-      document.getElementById('msgIn').textContent = d.mensajesRecibidos;
-      document.getElementById('msgOut').textContent = d.mensajesEnviados;
-      document.getElementById('reint').textContent = d.intentosReconexion;
-      document.getElementById('ver').textContent = 'v' + d.version;
-      document.getElementById('cuotaTexto').textContent = d.cuotaUsada + ' / ' + d.cuotaLimite;
-      document.getElementById('cuotaBarra').style.width = Math.min(100, Math.round((d.cuotaUsada / d.cuotaLimite) * 100)) + '%';
-      var caja = document.getElementById('qrCaja');
-      if (d.qr) { document.getElementById('qrImg').src = d.qr; caja.style.display = 'block'; } else { caja.style.display = 'none'; }
+      document.getElementById('led').className = 'led' + (d.conectado ? ' on' : '');
+      document.getElementById('estadoTxt').textContent = d.conectado ? 'CONECTADA' : 'DESCONECTADA · VINCULA WHATSAPP';
     } catch (e) {}
   }
   setInterval(pintarTiempo, 1000); pintarTiempo();
   setInterval(actualizar, 5000); actualizar();
 </script></body></html>`;
 }
-
-// Rutas públicas mínimas
-app.get('/health', (req, res) => res.type('text/plain').send('ok'));
-app.get('/logo.svg', (req, res) => { res.setHeader('Cache-Control', 'public, max-age=3600'); res.type('image/svg+xml').send(LOGO_SVG); });
-
-app.get('/login', (req, res) => { if (haySesion(req)) return res.redirect('/'); res.send(paginaLogin('')); });
-app.post('/login', (req, res) => {
-  if (!origenValido(req)) return res.status(403).send('Origen no permitido');
-  if (!permitir(`login:${req.ip}`, 8, 15 * 60 * 1000)) return res.status(429).send(paginaLogin('Demasiados intentos. Espera 15 minutos.'));
-  const clave = String((req.body && req.body.clave) || '');
-  if (!compararSeguro(clave, PANEL_CLAVE)) return res.status(401).send(paginaLogin('Clave incorrecta.'));
-  const token = crypto.randomBytes(32).toString('hex');
-  sesionesPanel.set(token, Date.now() + DURACION_SESION_MS);
-  const seguro = req.secure ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `${NOMBRE_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${DURACION_SESION_MS / 1000}${seguro}`);
-  res.redirect('/');
-});
-app.post('/logout', (req, res) => {
-  if (!origenValido(req)) return res.status(403).send('Origen no permitido');
-  const t = leerCookie(req, NOMBRE_COOKIE); if (t) sesionesPanel.delete(t);
-  res.setHeader('Set-Cookie', `${NOMBRE_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
-  res.redirect('/login');
-});
-
-// Todo lo siguiente exige sesión
-app.get('/status', requerirSesion, (req, res) => {
-  res.json({ conectado: estado.conectado, botActivo, uptimeSegundos: Math.floor((Date.now() - estado.inicio) / 1000), mensajesRecibidos: estado.mensajesRecibidos, mensajesEnviados: estado.mensajesEnviados, intentosReconexion: estado.intentosReconexion, cuotaUsada: contadorCuota.usados, cuotaLimite: LIMITE_DIARIO_ESTIMADO, version: VERSION_BOT, qr: estado.ultimoQR || null });
-});
-
-app.post('/panel/toggle', requerirSesion, (req, res) => {
-  if (!origenValido(req)) return res.status(403).send('Origen no permitido');
-  botActivo = !botActivo; res.redirect('/?m=toggle');
-});
-
-app.post('/panel/actualizacion', requerirSesion, async (req, res) => {
-  if (!origenValido(req)) return res.status(403).send('Origen no permitido');
-  if (!sockActivo) return res.redirect('/?m=vacio');
-  if (!permitir('anuncio-panel', 1, 10 * 60 * 1000)) return res.redirect('/?m=espera');
-  const mejoras = sanitizarParaPrompt((req.body && req.body.mejoras) || '', 300);
-  res.redirect('/?m=anuncio');
-  try {
-    const anuncio = await generarAnuncioActualizacionIA(mejoras);
-    const mensajeFinal = `${anuncio}\n\n_Versión actual: v${VERSION_BOT}_`;
-    const grupos = await sockActivo.groupFetchAllParticipating();
-    for (const jid of Object.keys(grupos)) { try { await sockActivo.sendMessage(jid, { text: mensajeFinal }); } catch (err) {} await dormir(1500); }
-  } catch (err) { console.log('⚠️ Error enviando anuncio desde el panel:', err.message); }
-});
-
-app.get('/', requerirSesion, (req, res) => res.send(paginaPanel(String(req.query.m || ''))));
 
 function paginaQR() {
   return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(NOMBRE_BOT)} · Vincular WhatsApp</title>${FUENTES_PANEL}
@@ -2389,14 +2187,12 @@ function paginaQR() {
   <div id="vacio" class="vacio">Esperando el código QR…</div>
   <div id="estado" class="estado grabado">GENERANDO CÓDIGO</div>
   <ol><li>Abre WhatsApp en el teléfono del bot.</li><li>Entra a <b>Dispositivos vinculados</b>.</li><li>Toca <b>Vincular un dispositivo</b> y escanea.</li></ol>
-  <a class="btn" href="/">VOLVER AL PANEL</a>
+  <a class="btn" href="/">VOLVER</a>
 </div>
 <script>
   async function revisar() {
     try {
-      var r = await fetch('/status', { credentials: 'same-origin' });
-      if (r.status === 401) { location.href = '/login'; return; }
-      var d = await r.json();
+      var d = await (await fetch('/qr-data')).json();
       var marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado');
       if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; }
       else if (d.qr) { document.getElementById('qr').src = d.qr; marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; }
@@ -2407,9 +2203,19 @@ function paginaQR() {
 </script></body></html>`;
 }
 
-app.get('/qr', requerirSesion, (req, res) => res.send(paginaQR()));
+app.get('/health', (req, res) => res.type('text/plain').send('ok'));
+app.get('/logo.svg', (req, res) => { res.setHeader('Cache-Control', 'public, max-age=3600'); res.type('image/svg+xml').send(LOGO_SVG); });
+// Estado mínimo y público (sin contadores ni datos internos).
+app.get('/status', (req, res) => res.json({ conectado: estado.conectado, uptimeSegundos: Math.floor((Date.now() - estado.inicio) / 1000), version: VERSION_BOT }));
+// El QR solo existe mientras WhatsApp NO está vinculado; al vincular desaparece.
+app.get('/qr-data', (req, res) => {
+  if (!permitir(`qr:${req.ip}`, 60, 60000)) return res.status(429).json({ error: 'demasiadas consultas' });
+  res.json({ conectado: estado.conectado, qr: estado.conectado ? null : (estado.ultimoQR || null) });
+});
+app.get('/qr', (req, res) => res.send(paginaQR()));
+app.get('/', (req, res) => res.send(paginaInicio()));
 
-app.listen(PUERTO, () => console.log(`🌐 Panel web activo en el puerto ${PUERTO}`));
+app.listen(PUERTO, () => console.log(`🌐 Página web activa en el puerto ${PUERTO}`));
 
 const URL_PROPIA = process.env.RENDER_EXTERNAL_URL;
 if (URL_PROPIA) setInterval(() => { fetch(`${URL_PROPIA.replace(/\/$/, '')}/health`).catch(() => {}); }, 4 * 60 * 1000);
