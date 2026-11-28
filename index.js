@@ -1,5 +1,5 @@
 require('dotenv').config();
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, downloadContentFromMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, downloadContentFromMessage, proto, prepareWAMessageMedia } = require('@whiskeysockets/baileys');
 const { GoogleGenAI } = require('@google/genai');
 const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
@@ -379,6 +379,8 @@ const TEXTO_AYUDA = `*COMANDOS · ${NOMBRE_BOT}*
 
 🎞️ *Stickers*
 • /sticker — cita un video (o envíalo con /sticker) y lo convierto en sticker animado con su audio 🔊
+• Por privado: envíame un sticker y luego un audio/video, y te devuelvo UN sticker con sonido 🎧
+• /audio — cita un video (o envíalo con /audio) y te mando su audio
 
 💬 *Opiniones*
 • /feedback <mensaje> — cuéntame qué puedo mejorar
@@ -749,8 +751,7 @@ async function convertirMediaASticker(bufferEntrada, esVideo) {
     let audio = null;
     if (esVideo) {
       try {
-        await ejecutarArchivo(RUTA_FFMPEG_BIN, ['-y', '-t', String(duracionUsada), '-i', entrada, '-vn', '-ac', '1', '-ar', '44100', '-c:a', 'aac', '-b:a', '96k', salidaAudio], { timeout: 30000 });
-        if (fs.existsSync(salidaAudio) && fs.statSync(salidaAudio).size > 1500) audio = fs.readFileSync(salidaAudio);
+        audio = await extraerOpusDeArchivo(entrada, duracionUsada); // Ogg/Opus: el formato del sound sticker
       } catch (err) { audio = null; }
     }
     return { webp: agregarExifWebp(webp, PACK_STICKER, AUTOR_STICKER), audio };
@@ -759,13 +760,16 @@ async function convertirMediaASticker(bufferEntrada, esVideo) {
   }
 }
 
-// ⚠️ Punto único de envío. Los stickers con sonido de WhatsApp todavía se están
-// desplegando y Baileys no expone aún un campo oficial para adjuntar el audio al
-// sticker, así que hoy se manda el sticker animado y, justo después, su audio.
-// Cuando Baileys soporte "sound stickers", solo hay que cambiar esta función.
+// Un solo mensaje: sticker con el audio integrado (Sound Sticker). Si el envío nativo falla se manda
+// el sticker normal y se avisa; nunca se manda el audio suelto.
 async function enviarStickerConAudio(sock, jid, webp, audio, msgCitado) {
-  await sock.sendMessage(jid, { sticker: webp }, { quoted: msgCitado });
-  if (audio) await sock.sendMessage(jid, { audio, mimetype: 'audio/mp4', ptt: false }, { quoted: msgCitado });
+  if (!audio) { await sock.sendMessage(jid, { sticker: webp }, { quoted: msgCitado }); return; }
+  try { await enviarSoundStickerNativo(sock, jid, webp, audio, msgCitado); }
+  catch (err) {
+    console.log('⚠️ Sound sticker nativo no disponible:', String(err.message).slice(0, 160));
+    if (err.message !== 'parche_no_aplicado') await sock.sendMessage(jid, { sticker: webp }, { quoted: msgCitado });
+    await sock.sendMessage(jid, { text: '🔇 No pude integrar el sonido en el sticker.' }, { quoted: msgCitado });
+  }
 }
 
 async function manejarComandoSticker(sock, jid, msg, jidUsuario) {
@@ -789,6 +793,224 @@ async function manejarComandoSticker(sock, jid, msg, jidUsuario) {
     const motivo = err.message === 'archivo_grande' ? '📦 Ese archivo pesa demasiado.' : err.message === 'demasiado_pesado' ? '📦 El video es muy pesado para un sticker, prueba con uno más corto.' : '💔 No pude crear el sticker, prueba con otro video.';
     await sock.sendMessage(jid, { text: motivo }, { quoted: msg });
   } finally { conversionesStickerActivas--; }
+}
+
+// ═══════════════════ SOUND STICKER NATIVO (un solo mensaje, audio integrado) ═══════════════════
+// Formato real de WhatsApp (ingeniería inversa de la comunidad, nov-2026, Baileys #2932):
+//   • El sticker (WebP) y el audio (Ogg/Opus) se suben como dos medios separados.
+//   • El audio viaja DENTRO del mensaje del sticker: StickerMessage.audioMessage (campo 26).
+//   • WhatsApp lo envuelve así:  Message.134 (FutureProof) → 1 (Message) → 26 (StickerMessage) → 26 (AudioMessage)
+// Baileys no conoce esos campos, por eso se parchea proto.Message.encode SOLO para el sticker marcado
+// (el resto de mensajes sale byte a byte idéntico).
+const MODO_SOUND_STICKER = 'envuelto134'; // 'envuelto134' = como lo envía WhatsApp | 'directo' = stickerMessage normal con audio en el campo 26
+const MAX_SEGUNDOS_SOUND = 10;
+const MAX_BYTES_STICKER_ENTRADA = 2 * 1024 * 1024;
+const MAPA_SOUND = new Map(); // sha256(WebP) → bytes del AudioMessage
+let parcheSoundInstalado = false;
+let contadorSoundAplicados = 0;
+
+function varintBytes(n) { const out = []; let v = n; while (v > 127) { out.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); } out.push(v); return Buffer.from(out); }
+function campoBytesProto(numero, contenido) { const c = Buffer.from(contenido); return Buffer.concat([varintBytes(numero * 8 + 2), varintBytes(c.length), c]); }
+function campoVarintProto(numero, valor) { return Buffer.concat([varintBytes(numero * 8), varintBytes(valor)]); }
+
+// Lector protobuf sin esquema: devuelve [{ campo, tipo, valor }]
+function leerCamposProto(buf) {
+  const campos = []; let i = 0;
+  const leerVarint = () => { let r = 0, mult = 1, b; do { b = buf[i++]; r += (b & 0x7f) * mult; mult *= 128; } while (b & 0x80); return r; };
+  while (i < buf.length) {
+    const clave = leerVarint(); const campo = Math.floor(clave / 8); const tipo = clave & 7;
+    if (tipo === 0) campos.push({ campo, tipo, valor: leerVarint() });
+    else if (tipo === 2) { const n = leerVarint(); campos.push({ campo, tipo, valor: buf.subarray(i, i + n) }); i += n; }
+    else if (tipo === 1) { campos.push({ campo, tipo, valor: buf.subarray(i, i + 8) }); i += 8; }
+    else if (tipo === 5) { campos.push({ campo, tipo, valor: buf.subarray(i, i + 4) }); i += 4; }
+    else throw new Error('protobuf_invalido');
+  }
+  return campos;
+}
+
+function instalarParcheSoundSticker() {
+  if (parcheSoundInstalado) return;
+  if (!proto || !proto.Message || typeof proto.Message.encode !== 'function' || !proto.Message.StickerMessage || !proto.Message.AudioMessage) throw new Error('baileys_sin_proto');
+  const encodeOriginal = proto.Message.encode;
+  proto.Message.encode = function (mensaje, escritor) {
+    const sticker = mensaje && mensaje.stickerMessage;
+    const sha = sticker && sticker.fileSha256 ? Buffer.from(sticker.fileSha256).toString('hex') : null;
+    const bytesAudio = sha ? MAPA_SOUND.get(sha) : null;
+    if (!bytesAudio) return encodeOriginal.call(this, mensaje, escritor); // mensajes normales: sin tocar
+    const bytesSticker = Buffer.from(proto.Message.StickerMessage.encode(sticker).finish());
+    const stickerConAudio = Buffer.concat([bytesSticker, campoVarintProto(24, 0), campoBytesProto(26, bytesAudio)]);
+    const resto = { ...mensaje, stickerMessage: null };
+    const w = encodeOriginal.call(this, resto, escritor);
+    if (MODO_SOUND_STICKER === 'directo') w.uint32(26 * 8 + 2).bytes(stickerConAudio);
+    else w.uint32(134 * 8 + 2).bytes(campoBytesProto(1, campoBytesProto(26, stickerConAudio)));
+    contadorSoundAplicados++;
+    return w;
+  };
+  parcheSoundInstalado = true;
+  // Autoverificación: codifica un mensaje de prueba y comprueba la estructura de bytes.
+  const sha = crypto.randomBytes(32); const clave = sha.toString('hex');
+  const audioPrueba = Buffer.from(proto.Message.AudioMessage.encode({ mimetype: 'audio/ogg; codecs=opus', seconds: 1 }).finish());
+  MAPA_SOUND.set(clave, audioPrueba);
+  const antes = contadorSoundAplicados;
+  try {
+    const bytes = Buffer.from(proto.Message.encode({ stickerMessage: { mimetype: 'image/webp', fileSha256: sha } }).finish());
+    const raiz = leerCamposProto(bytes);
+    let stickerCampos;
+    if (MODO_SOUND_STICKER === 'directo') stickerCampos = leerCamposProto(raiz.find(c => c.campo === 26).valor);
+    else {
+      const envoltorio = raiz.find(c => c.campo === 134); if (!envoltorio) throw new Error('falta_campo_134');
+      const interno = leerCamposProto(envoltorio.valor).find(c => c.campo === 1);
+      stickerCampos = leerCamposProto(leerCamposProto(interno.valor).find(c => c.campo === 26).valor);
+    }
+    const audio = stickerCampos.find(c => c.campo === 26);
+    if (!audio || !Buffer.from(audio.valor).equals(audioPrueba)) throw new Error('audio_no_integrado');
+  } catch (err) { parcheSoundInstalado = false; proto.Message.encode = encodeOriginal; throw new Error('autoverificacion_fallida: ' + err.message); }
+  finally { MAPA_SOUND.delete(clave); contadorSoundAplicados = antes; }
+}
+
+// ── Utilidades de WebP y de audio Ogg/Opus ──
+function inspeccionarWebp(buf) {
+  if (!buf || buf.length < 30 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') return { valido: false, animado: false };
+  const animado = buf.toString('ascii', 12, 16) === 'VP8X' && (buf[20] & 0x02) !== 0;
+  return { valido: true, animado };
+}
+function duracionOggOpus(buf) {
+  const ultimo = buf.lastIndexOf('OggS'); if (ultimo < 0 || ultimo + 14 > buf.length) return 0;
+  const granule = Number(buf.readBigUInt64LE(ultimo + 6)); if (!(granule > 0) || granule > 48000 * 3600) return 0;
+  const cab = buf.indexOf('OpusHead'); const preSkip = cab >= 0 ? buf.readUInt16LE(cab + 10) : 312;
+  return Math.max(0, (granule - preSkip) / 48000);
+}
+// Convierte cualquier audio/video a Ogg/Opus mono 48 kHz (lo que usa el sound sticker). Devuelve { buffer, segundos } o null si no hay audio.
+async function extraerOpusDeArchivo(rutaEntrada, maxSegundos) {
+  const salida = path.join(__dirname, `temp_sticker_opus_${Date.now()}_${Math.floor(Math.random() * 1e6)}.ogg`);
+  const base = ['-y', '-i', rutaEntrada, '-vn', '-t', String(maxSegundos), '-ac', '1', '-ar', '48000'];
+  const intentos = [[...base, '-c:a', 'libopus', '-b:a', '48k', '-application', 'audio', '-f', 'ogg', salida], [...base, '-c:a', 'opus', '-strict', '-2', '-b:a', '48k', '-f', 'ogg', salida]];
+  try {
+    let ultimoError = null;
+    for (const args of intentos) {
+      try { await ejecutarArchivo(RUTA_FFMPEG_BIN, args, { timeout: 45000 }); ultimoError = null; break; } catch (err) { ultimoError = err; if (/does not contain any stream|matches no streams/i.test(err.message)) return null; }
+    }
+    if (ultimoError || !fs.existsSync(salida)) return null;
+    const buffer = fs.readFileSync(salida);
+    if (buffer.length < 1500) return null;
+    const segundos = Math.max(1, Math.round(duracionOggOpus(buffer) || maxSegundos));
+    return { buffer, segundos };
+  } finally { if (fs.existsSync(salida)) { try { fs.unlinkSync(salida); } catch {} } }
+}
+async function convertirBufferAOpus(bufferEntrada, maxSegundos) {
+  const entrada = path.join(__dirname, `temp_sticker_in_${Date.now()}_${Math.floor(Math.random() * 1e6)}`);
+  try { fs.writeFileSync(entrada, bufferEntrada); return await extraerOpusDeArchivo(entrada, maxSegundos); }
+  finally { if (fs.existsSync(entrada)) { try { fs.unlinkSync(entrada); } catch {} } }
+}
+
+// ── Envío: UN solo mensaje con el sticker y su audio integrado ──
+let colaSoundSticker = Promise.resolve();
+function enSerieSound(tarea) { const p = colaSoundSticker.then(tarea, tarea); colaSoundSticker = p.catch(() => {}); return p; }
+
+async function enviarSoundStickerNativo(sock, jid, webp, audioOpus, msgCitado) {
+  if (typeof prepareWAMessageMedia !== 'function' || typeof sock.waUploadToServer !== 'function') throw new Error('baileys_sin_subida_de_medios');
+  const info = inspeccionarWebp(webp); if (!info.valido) throw new Error('sticker_no_valido');
+  instalarParcheSoundSticker();
+  return enSerieSound(async () => {
+    const subida = await prepareWAMessageMedia({ audio: audioOpus.buffer, mimetype: 'audio/ogg; codecs=opus', ptt: false, seconds: audioOpus.segundos }, { upload: sock.waUploadToServer });
+    if (!subida || !subida.audioMessage) throw new Error('subida_de_audio_fallida');
+    const sha = crypto.createHash('sha256').update(webp).digest('hex');
+    MAPA_SOUND.set(sha, Buffer.from(proto.Message.AudioMessage.encode(subida.audioMessage).finish()));
+    const antes = contadorSoundAplicados;
+    try { await sock.sendMessage(jid, { sticker: webp, isAnimated: info.animado }, msgCitado ? { quoted: msgCitado } : undefined); }
+    finally { MAPA_SOUND.delete(sha); }
+    if (contadorSoundAplicados === antes) throw new Error('parche_no_aplicado'); // el mensaje salió sin audio: se avisa en vez de fallar en silencio
+  });
+}
+
+// ── Flujo por privado: el usuario manda un sticker y luego el audio ──
+const sesionesSound = new Map(); // remitente → { webp, expira }
+const DURACION_SESION_SOUND_MS = 3 * 60 * 1000;
+let soundStickersActivos = 0;
+setInterval(() => { const ahora = Date.now(); for (const [k, s] of sesionesSound) if (s.expira < ahora) sesionesSound.delete(k); }, 60 * 1000).unref();
+
+// Devuelve true si el mensaje fue consumido por este flujo.
+async function manejarSoundStickerPrivado(sock, remitente, msg) {
+  const m = desenvolverMensaje(msg.message) || {};
+  const numero = extraerNumero(remitente);
+
+  // 1) Llega un sticker → se guarda y se pide el audio
+  if (m.stickerMessage) {
+    if (!permitir(`sound:${numero}`, 6, 60000)) { await sock.sendMessage(remitente, { text: '⏳ Vas muy rápido, espera un momentito 💕' }); return true; }
+    try {
+      const webp = await descargarMediaLimitado(m.stickerMessage, 'sticker', MAX_BYTES_STICKER_ENTRADA);
+      if (!inspeccionarWebp(webp).valido) return false;
+      if (sesionesSound.size >= 200) sesionesSound.delete(sesionesSound.keys().next().value);
+      sesionesSound.set(remitente, { webp, expira: Date.now() + DURACION_SESION_SOUND_MS });
+      await sock.sendMessage(remitente, { text: `🔊 ¡Sticker recibido! Ahora envíame el audio que quieres ponerle: una nota de voz, un audio o un video (uso hasta ${MAX_SEGUNDOS_SOUND} s). Tienes 3 minutos.` });
+    } catch (err) { await sock.sendMessage(remitente, { text: err.message === 'archivo_grande' ? '📦 Ese sticker pesa demasiado.' : '💔 No pude leer ese sticker.' }); }
+    return true;
+  }
+
+  // 2) Llega un audio / nota de voz / video y hay un sticker esperando → se genera el sound sticker
+  const sesion = sesionesSound.get(remitente);
+  if (!sesion || sesion.expira < Date.now()) { if (sesion) sesionesSound.delete(remitente); return false; }
+  const nodo = m.audioMessage || m.videoMessage; if (!nodo) return false;
+  if (m.videoMessage && /^\s*\//.test(m.videoMessage.caption || '')) return false; // un video con comando (/sticker, /audio) sigue su camino normal
+  if (!permitir(`sound-audio:${numero}`, 6, 60000)) { await sock.sendMessage(remitente, { text: '⏳ Vas muy rápido, espera un momentito 💕' }); return true; }
+  if (soundStickersActivos >= 2) { await sock.sendMessage(remitente, { text: '🙈 Estoy haciendo otros stickers, inténtalo en unos segundos.' }); return true; }
+  const bruto = nodo.fileLength; const tamano = Number(typeof bruto?.toNumber === 'function' ? bruto.toNumber() : bruto) || 0;
+  if (tamano > MAX_BYTES_MEDIA_ENTRADA) { await sock.sendMessage(remitente, { text: '📦 Ese archivo pesa demasiado (máximo 30 MB).' }); return true; }
+
+  sesionesSound.delete(remitente);
+  soundStickersActivos++;
+  try {
+    await sock.sendMessage(remitente, { text: '🎧 Creando tu sticker con sonido...' }, { quoted: msg });
+    const bufferEntrada = await descargarMediaLimitado(nodo, m.audioMessage ? 'audio' : 'video', MAX_BYTES_MEDIA_ENTRADA);
+    const audioOpus = await convertirBufferAOpus(bufferEntrada, MAX_SEGUNDOS_SOUND);
+    if (!audioOpus) { await sock.sendMessage(remitente, { text: '🔇 Ese archivo no tiene audio. Envíame otro audio o video.' }); sesionesSound.set(remitente, { webp: sesion.webp, expira: Date.now() + DURACION_SESION_SOUND_MS }); return true; }
+    await enviarSoundStickerNativo(sock, remitente, sesion.webp, audioOpus, msg);
+  } catch (err) {
+    console.log('❌ Error creando sound sticker:', String(err.message).slice(0, 200));
+    const motivo = err.message === 'archivo_grande' ? '📦 Ese archivo pesa demasiado.' : '💔 No pude crear el sticker con sonido, inténtalo de nuevo.';
+    await sock.sendMessage(remitente, { text: motivo }, { quoted: msg });
+  } finally { soundStickersActivos--; }
+  return true;
+}
+
+// ═══════════════════ /audio — extrae el audio de un video ═══════════════════
+const PATRON_COMANDO_AUDIO = /^\/audio(?:\s|$)/i;
+const MAX_SEGUNDOS_EXTRACCION = 600;
+let extraccionesAudioActivas = 0;
+
+function extraerVideoParaAudio(msg) {
+  const directo = desenvolverMensaje(msg.message);
+  if (directo?.videoMessage) return directo.videoMessage;
+  const citado = desenvolverMensaje(directo?.extendedTextMessage?.contextInfo?.quotedMessage);
+  return citado?.videoMessage || null;
+}
+
+async function manejarComandoAudio(sock, jid, msg, jidUsuario) {
+  const nodo = extraerVideoParaAudio(msg);
+  if (!nodo) { await sock.sendMessage(jid, { text: '🎧 Cita un video con /audio (o envíalo con /audio en la descripción) y te mando su audio.' }, { quoted: msg }); return; }
+  if (!permitir(`extraer-audio:${extraerNumero(jidUsuario)}`, 4, 60000)) { await sock.sendMessage(jid, { text: '⏳ Vas muy rápido, espera un momentito 💕' }, { quoted: msg }); return; }
+  if (extraccionesAudioActivas >= 2) { await sock.sendMessage(jid, { text: '🙈 Estoy extrayendo otros audios, inténtalo en unos segundos.' }, { quoted: msg }); return; }
+  const bruto = nodo.fileLength; const tamano = Number(typeof bruto?.toNumber === 'function' ? bruto.toNumber() : bruto) || 0;
+  if (tamano > MAX_BYTES_MEDIA_ENTRADA) { await sock.sendMessage(jid, { text: '📦 Ese video pesa demasiado (máximo 30 MB).' }, { quoted: msg }); return; }
+
+  extraccionesAudioActivas++;
+  const id = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  const entrada = path.join(__dirname, `temp_sticker_in_${id}`);
+  const salida = path.join(__dirname, `temp_sticker_audio_${id}.m4a`);
+  try {
+    await sock.sendMessage(jid, { text: '🎧 Extrayendo el audio...' }, { quoted: msg });
+    fs.writeFileSync(entrada, await descargarMediaLimitado(nodo, 'video', MAX_BYTES_MEDIA_ENTRADA));
+    try { await ejecutarArchivo(RUTA_FFMPEG_BIN, ['-y', '-i', entrada, '-vn', '-t', String(MAX_SEGUNDOS_EXTRACCION), '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', salida], { timeout: 120000 }); }
+    catch (err) { if (/does not contain any stream|matches no streams/i.test(err.message)) { await sock.sendMessage(jid, { text: '🔇 Ese video no tiene audio.' }, { quoted: msg }); return; } throw err; }
+    if (!fs.existsSync(salida) || fs.statSync(salida).size < 1000) { await sock.sendMessage(jid, { text: '🔇 Ese video no tiene audio.' }, { quoted: msg }); return; }
+    await sock.sendMessage(jid, { audio: fs.readFileSync(salida), mimetype: 'audio/mp4', ptt: false }, { quoted: msg });
+  } catch (err) {
+    console.log('❌ Error extrayendo audio:', String(err.message).slice(0, 200));
+    await sock.sendMessage(jid, { text: err.message === 'archivo_grande' ? '📦 Ese video pesa demasiado.' : '💔 No pude extraer el audio, prueba con otro video.' }, { quoted: msg });
+  } finally {
+    extraccionesAudioActivas--;
+    [entrada, salida].forEach(r => { if (fs.existsSync(r)) { try { fs.unlinkSync(r); } catch {} } });
+  }
 }
 
 // ── ENTENDER AUDIOS — se cita un audio + se menciona al bot ────────────────
@@ -1660,6 +1882,7 @@ async function procesarMensajeGrupo(sock, msg, identificadoresBot) {
 
   if (/^\/comando\s+(?:shirley|anzy)$/i.test(texto)) { await sock.sendMessage(jidGrupo, { text: TEXTO_AYUDA }); return; }
   if (PATRON_COMANDO_STICKER.test(texto)) { await manejarComandoSticker(sock, jidGrupo, msg, jidUsuario); return; }
+  if (PATRON_COMANDO_AUDIO.test(texto)) { await manejarComandoAudio(sock, jidGrupo, msg, jidUsuario); return; }
   if (PATRON_COMANDO_TIKTOK.test(texto)) { await manejarComandoTiktok(sock, jidGrupo, texto.replace(PATRON_COMANDO_TIKTOK, '').trim()); return; }
   if (PATRON_COMANDO_YOUTUBE.test(texto)) { const m = texto.match(PATRON_COMANDO_YOUTUBE); await manejarComandoYoutube(sock, jidGrupo, m[1]); return; }
   if (PATRON_COMANDO_YOUTUBEVIDEO.test(texto)) { const m = texto.match(PATRON_COMANDO_YOUTUBEVIDEO); await manejarComandoYoutubeVideo(sock, jidGrupo, m[1]); return; }
@@ -1799,11 +2022,13 @@ async function iniciarBot() {
         const textoPersonal = obtenerTextoMensaje(msg);
         if (esNumeroIgnorado(remitente)) return;
         registrarNombreConocido(remitente, msg.pushName);
+        if (await manejarSoundStickerPrivado(sock, remitente, msg)) return;
 
         if (!textoPersonal) return;
 
         if (/^\/comando\s+(?:shirley|anzy)$/i.test(textoPersonal)) { await sock.sendMessage(remitente, { text: TEXTO_AYUDA }); return; }
         if (PATRON_COMANDO_STICKER.test(textoPersonal)) { await manejarComandoSticker(sock, remitente, msg, remitente); return; }
+        if (PATRON_COMANDO_AUDIO.test(textoPersonal)) { await manejarComandoAudio(sock, remitente, msg, remitente); return; }
         if (PATRON_COMANDO_TIKTOK.test(textoPersonal)) { await manejarComandoTiktok(sock, remitente, textoPersonal.replace(PATRON_COMANDO_TIKTOK, '').trim()); return; }
         if (PATRON_COMANDO_YOUTUBE.test(textoPersonal)) { const m = textoPersonal.match(PATRON_COMANDO_YOUTUBE); await manejarComandoYoutube(sock, remitente, m[1]); return; }
         if (PATRON_COMANDO_YOUTUBEVIDEO.test(textoPersonal)) { const m = textoPersonal.match(PATRON_COMANDO_YOUTUBEVIDEO); await manejarComandoYoutubeVideo(sock, remitente, m[1]); return; }
@@ -1881,7 +2106,7 @@ const LISTA_COMANDOS_PANEL = [
   { cat: '🧠 Inteligencia Artificial', items: [['/shirley <pregunta>', 'Pregúntale a la IA'], ['@bot <pregunta>', 'Mencionando al bot'], ['Cita un audio + menciona', 'Entiende y responde sobre el audio 🎙️'], ['/imagen <descripción>', 'Genera una imagen con IA']] },
   { cat: '🎭 Modos', items: [['/novia on · off', 'Modo cariñoso'], ['/amiga on · off', 'Modo amiga'], ['/novia @usuario', 'Solo propietario — activa modo novia dirigido a esa persona']] },
   { cat: '🎉 Descargas', items: [['/tiktok <enlace>', 'TikTok sin marca de agua'], ['/youtube <enlace>', 'Audio de YouTube'], ['/youtubevideo <enlace>', 'Video de YouTube'], ['/facebook <enlace>', 'Video de Facebook'], ['/facebookaudio <enlace>', 'Audio de Facebook'], ['/instagram <enlace>', 'Video de Instagram']] },
-  { cat: '🎞️ Stickers', items: [['/sticker', 'Cita un video (o envíalo con /sticker) → sticker animado con audio 🔊']] },
+  { cat: '🎞️ Stickers', items: [['/sticker', 'Cita un video (o envíalo con /sticker) → sticker animado con audio 🔊'], ['Sticker + audio (privado)', 'Envía un sticker y luego un audio o video → sticker con sonido'], ['/audio', 'Cita un video (o envíalo con /audio) → te mando su audio']] },
   { cat: '🎉 Utilidades', items: [['/frase', 'Frase random'], ['/perfil @user', 'Actividad en el grupo'], ['/feedback <mensaje>', 'Envía tu opinión o sugerencia']] },
   { cat: '👑 Admin (grupo)', items: [['/promover @user', 'Lo hace admin'], ['/degradar @user', 'Le quita admin'], ['/todos <msj>', 'Etiqueta a todos'], ['/cerrar · /abrir', 'Controla quién escribe'], ['/recordatorio <n>S/M/H <texto>', 'Aviso al grupo'], ['/ranking', 'Top de más activas']] },
   { cat: '👑 SOLO PROPIETARIO (oculto del chat)', items: [
