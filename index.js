@@ -1971,40 +1971,190 @@ function registrarBienvenidasYDespedidas(sock) {
 }
 
 const estado = { conectado: false, inicio: Date.now(), mensajesRecibidos: 0, mensajesEnviados: 0, ultimoQR: null, intentosReconexion: 0, ultimoError: null };
-function calcularEsperaReconexion(intentos) { const base = Math.min(3000 * Math.pow(2, intentos), 60000); return intentos > 8 ? 90000 : base; }
+function calcularEsperaReconexion(intentos) { return Math.min(3000 * Math.pow(2, Math.min(intentos, 5)), 60000); }
 
 const almacenMensajes = new Map();
 let nubeInicializada = false;
 let IDENTIFICADORES_BOT_CACHE = [];
 
+// ═══════════ RESPALDO DE LA SESIÓN DE WHATSAPP ═══════════
+// Render borra los archivos locales cada vez que reinicia o redespliega el servicio, y con ellos la carpeta
+// "sesion": por eso había que vincular de nuevo. Ahora la sesión se respalda CIFRADA (AES-256-GCM) en tu
+// repositorio de GitHub (el mismo GITHUB_TOKEN/GITHUB_REPO que ya usas) y se restaura sola al arrancar.
+const zlib = require('zlib');
+const RUTA_SESION = path.join(__dirname, 'sesion');
+const GITHUB_RUTA_SESION = limpiarValorEnv(process.env.GITHUB_RUTA_SESION) || 'respaldo/sesion.enc';
+const ARCHIVOS_DATOS_RESPALDO = ['memoria.json', 'perfiles.json', 'retroalimentacion.json', 'silenciados.json', 'movimientos.json'];
+const NOMBRE_ARCHIVO_SEGURO = /^[A-Za-z0-9_.@\-]+$/;
+let ultimoHashRespaldo = null; let respaldoEnCurso = false; let temporizadorRespaldo = null;
+
+function claveRespaldo() {
+  const base = limpiarValorEnv(process.env.CLAVE_SESION) || GITHUB_TOKEN; // CLAVE_SESION es opcional
+  return base ? crypto.createHash('sha256').update('shirley-sesion:' + base).digest() : null;
+}
+function cifrarRespaldo(buf, clave) {
+  const iv = crypto.randomBytes(12); const c = crypto.createCipheriv('aes-256-gcm', clave, iv);
+  const datos = Buffer.concat([c.update(buf), c.final()]);
+  return Buffer.concat([Buffer.from('SH1'), iv, c.getAuthTag(), datos]);
+}
+function descifrarRespaldo(buf, clave) {
+  if (buf.length < 32 || buf.toString('ascii', 0, 3) !== 'SH1') throw new Error('formato_desconocido');
+  const d = crypto.createDecipheriv('aes-256-gcm', clave, buf.subarray(3, 15)); d.setAuthTag(buf.subarray(15, 31));
+  return Buffer.concat([d.update(buf.subarray(31)), d.final()]);
+}
+function sesionLocalValida() {
+  try { const c = JSON.parse(fs.readFileSync(path.join(RUTA_SESION, 'creds.json'), 'utf-8')); return !!(c && c.noiseKey && c.signedIdentityKey); } catch { return false; }
+}
+function empaquetarSesion() {
+  const paquete = { v: 1, sesion: {}, datos: {} };
+  for (const f of fs.readdirSync(RUTA_SESION)) {
+    if (!NOMBRE_ARCHIVO_SEGURO.test(f)) continue;
+    const p = path.join(RUTA_SESION, f);
+    try {
+      if (!fs.statSync(p).isFile()) continue;
+      const contenido = fs.readFileSync(p);
+      if (f.endsWith('.json')) JSON.parse(contenido.toString('utf-8')); // si un archivo está a medio escribir, se omite
+      paquete.sesion[f] = contenido.toString('base64');
+    } catch { /* archivo en escritura o ilegible: se omite en esta pasada */ }
+  }
+  for (const f of ARCHIVOS_DATOS_RESPALDO) { const p = path.join(__dirname, f); try { if (fs.existsSync(p)) { const c = fs.readFileSync(p); JSON.parse(c.toString('utf-8')); paquete.datos[f] = c.toString('base64'); } } catch {} }
+  return paquete;
+}
+const cabecerasGithub = (aceptar = 'application/vnd.github+json') => ({ 'Authorization': `Bearer ${GITHUB_TOKEN}`, 'Accept': aceptar });
+const urlRespaldoGithub = () => `${GITHUB_API_BASE}/repos/${GITHUB_REPO}/contents/${GITHUB_RUTA_SESION.split('/').map(encodeURIComponent).join('/')}`;
+
+async function githubShaRespaldo() {
+  const res = await fetch(`${urlRespaldoGithub()}?ref=${GITHUB_RAMA}`, { headers: cabecerasGithub() });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub respondió ${res.status}`);
+  return (await res.json()).sha || null;
+}
+async function githubLeerRespaldo() {
+  const res = await fetch(`${urlRespaldoGithub()}?ref=${GITHUB_RAMA}`, { headers: cabecerasGithub('application/vnd.github.raw') });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub respondió ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function respaldarSesion(forzar = false) {
+  if (!GITHUB_TOKEN || !GITHUB_REPO || respaldoEnCurso || !sesionLocalValida()) return;
+  const clave = claveRespaldo(); if (!clave) return;
+  respaldoEnCurso = true;
+  try {
+    const plano = zlib.gzipSync(Buffer.from(JSON.stringify(empaquetarSesion())));
+    const hash = crypto.createHash('sha256').update(plano).digest('hex');
+    if (hash === ultimoHashRespaldo) return; // sin cambios desde el último respaldo
+    for (let intento = 0; intento < 2; intento++) {
+      const sha = await githubShaRespaldo();
+      const res = await fetch(urlRespaldoGithub(), { method: 'PUT', headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: `Respaldo de sesión — ${new Date().toISOString()}`, content: cifrarRespaldo(plano, clave).toString('base64'), branch: GITHUB_RAMA, ...(sha ? { sha } : {}) }) });
+      if (res.ok) { ultimoHashRespaldo = hash; console.log('💾 Sesión de WhatsApp respaldada.'); return; }
+      if (res.status !== 409 && res.status !== 422) throw new Error(`GitHub respondió ${res.status}`);
+    }
+  } catch (err) { console.log('⚠️ No se pudo respaldar la sesión:', err.message); }
+  finally { respaldoEnCurso = false; }
+}
+function programarRespaldo(ms = 30000) {
+  if (!GITHUB_TOKEN || !GITHUB_REPO) return;
+  if (temporizadorRespaldo) clearTimeout(temporizadorRespaldo);
+  temporizadorRespaldo = setTimeout(() => { temporizadorRespaldo = null; respaldarSesion(); }, ms);
+  if (temporizadorRespaldo.unref) temporizadorRespaldo.unref();
+}
+
+async function restaurarSesionSiHaceFalta() {
+  if (sesionLocalValida()) return;
+  if (!GITHUB_TOKEN || !GITHUB_REPO) { console.log('⚠️ Sin GITHUB_TOKEN/GITHUB_REPO no hay respaldo: la sesión de WhatsApp se pierde cuando Render reinicia.'); return; }
+  try {
+    const crudo = await githubLeerRespaldo();
+    if (!crudo) { console.log('ℹ️ No hay respaldo de sesión todavía (se creará al vincular).'); return; }
+    const paquete = JSON.parse(zlib.gunzipSync(descifrarRespaldo(crudo, claveRespaldo())).toString('utf-8'));
+    fs.mkdirSync(RUTA_SESION, { recursive: true });
+    for (const [nombre, b64] of Object.entries(paquete.sesion || {})) { if (NOMBRE_ARCHIVO_SEGURO.test(nombre) && nombre !== '..' && nombre !== '.') fs.writeFileSync(path.join(RUTA_SESION, nombre), Buffer.from(b64, 'base64')); }
+    for (const [nombre, b64] of Object.entries(paquete.datos || {})) { const destino = path.join(__dirname, nombre); if (ARCHIVOS_DATOS_RESPALDO.includes(nombre) && !fs.existsSync(destino)) fs.writeFileSync(destino, Buffer.from(b64, 'base64')); }
+    console.log('♻️ Sesión de WhatsApp restaurada desde el respaldo: no hace falta vincular de nuevo.');
+  } catch (err) { console.log('⚠️ No se pudo restaurar el respaldo (¿cambió GITHUB_TOKEN/CLAVE_SESION?):', err.message); }
+}
+
+// Sesión cerrada desde el teléfono o dañada: se borra la local Y el respaldo (si no, se "resucitaría" la sesión muerta).
+async function descartarSesion() {
+  try { fs.rmSync(RUTA_SESION, { recursive: true, force: true }); } catch {}
+  ultimoHashRespaldo = null;
+  if (!GITHUB_TOKEN || !GITHUB_REPO) return;
+  try {
+    const sha = await githubShaRespaldo();
+    if (sha) await fetch(urlRespaldoGithub(), { method: 'DELETE', headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'Sesión descartada', sha, branch: GITHUB_RAMA }) });
+  } catch (err) { console.log('⚠️ No se pudo borrar el respaldo:', err.message); }
+}
+
+// Render avisa con SIGTERM antes de apagar: se guarda un último respaldo.
+let cerrandoProceso = false;
+async function cerrarLimpio(senal) {
+  if (cerrandoProceso) return; cerrandoProceso = true;
+  console.log(`🛑 ${senal}: guardando respaldo de la sesión antes de apagar...`);
+  try { await Promise.race([respaldarSesion(true), dormir(8000)]); } catch {}
+  process.exit(0);
+}
+process.on('SIGTERM', () => cerrarLimpio('SIGTERM'));
+process.on('SIGINT', () => cerrarLimpio('SIGINT'));
+setInterval(() => respaldarSesion(), 10 * 60 * 1000).unref(); // los cambios de claves no siempre avisan: se revisa cada 10 min
+
+// ═══════════ CICLO DE CONEXIÓN (reconexión robusta) ═══════════
+let iniciandoBot = false; let arranquePesadoHecho = false; let temporizadorReinicio = null; let conflictosSesion = 0;
+function programarReinicio(ms) {
+  if (temporizadorReinicio) clearTimeout(temporizadorReinicio);
+  temporizadorReinicio = setTimeout(() => { temporizadorReinicio = null; iniciarBot(); }, ms);
+}
+// Envoltorio: cualquier error al iniciar (red caída, GitHub, etc.) reintenta en vez de dejar el bot muerto.
 async function iniciarBot() {
+  if (iniciandoBot) return;
+  iniciandoBot = true;
+  try { await iniciarBotInterno(); }
+  catch (err) {
+    console.log('❌ Error iniciando WhatsApp, reintento:', err && err.message);
+    estado.intentosReconexion++; estado.ultimoError = err && err.message;
+    programarReinicio(calcularEsperaReconexion(estado.intentosReconexion));
+  } finally { iniciandoBot = false; }
+}
+
+async function iniciarBotInterno() {
   limpiarArchivosTemporalesViejos();
-  await verificarBinarioYtDlp();
-  await actualizarSistema();
+  // yt-dlp / pip solo se revisan en el primer arranque (antes se repetían en CADA reconexión y la retrasaban minutos)
+  if (!arranquePesadoHecho) { arranquePesadoHecho = true; await verificarBinarioYtDlp(); await actualizarSistema(); }
 
   if (!nubeInicializada) { await inicializarNubeIntegrantes(); await inicializarNubePropietarios(); nubeInicializada = true; }
 
-  const { state, saveCreds } = await useMultiFileAuthState('sesion');
-  const { version } = await fetchLatestBaileysVersion();
+  await restaurarSesionSiHaceFalta();
+  if (sockActivo) { try { sockActivo.end(undefined); } catch {} } // se cierra el socket anterior para no dejar conexiones duplicadas
+  const { state, saveCreds } = await useMultiFileAuthState(RUTA_SESION);
+  let version;
+  try { ({ version } = await fetchLatestBaileysVersion()); } catch (err) { console.log('⚠️ No pude consultar la versión de WhatsApp, uso la incluida:', err.message); }
 
-  const sock = makeWASocket({ auth: state, version, printQRInTerminal: false, browser: [NOMBRE_BOT, 'Chrome', '2.0.0'], syncFullHistory: false, markOnlineOnConnect: true, getMessage: async (key) => almacenMensajes.get(key.id) || undefined, logger: pino({ level: 'error' }) });
+  const sock = makeWASocket({ auth: state, version, printQRInTerminal: false, browser: [NOMBRE_BOT, 'Chrome', '2.0.0'], syncFullHistory: false, markOnlineOnConnect: true, keepAliveIntervalMs: 25000, connectTimeoutMs: 60000, defaultQueryTimeoutMs: 60000, getMessage: async (key) => almacenMensajes.get(key.id) || undefined, logger: pino({ level: 'error' }) });
 
   sockActivo = sock;
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => { try { await saveCreds(); } catch (err) { console.log('⚠️ Error guardando credenciales:', err.message); } programarRespaldo(30000); });
   registrarBienvenidasYDespedidas(sock);
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, qr, lastDisconnect } = update;
     if (qr) { estado.ultimoQR = await QRCode.toDataURL(qr); qrcodeTerminal.generate(qr, { small: true }); }
-    if (connection === 'open') { estado.conectado = true; estado.intentosReconexion = 0; estado.ultimoQR = null; IDENTIFICADORES_BOT_CACHE = obtenerIdentificadoresBot(sock); console.log('\n✅ BOT CONECTADO Y LISTO ✅'); }
+    if (connection === 'open') { estado.conectado = true; estado.intentosReconexion = 0; conflictosSesion = 0; programarRespaldo(20000); estado.ultimoQR = null; IDENTIFICADORES_BOT_CACHE = obtenerIdentificadoresBot(sock); console.log('\n✅ BOT CONECTADO Y LISTO ✅'); }
     if (connection === 'close') {
       estado.conectado = false;
       const motivo = lastDisconnect?.error?.output?.statusCode;
       estado.ultimoError = lastDisconnect?.error?.message || 'Desconocido';
-      if (motivo === DisconnectReason.loggedOut || motivo === DisconnectReason.badSession) { console.log('❌ Sesión inválida. Borra "sesion" y vuelve a escanear.'); return; }
-      if (motivo === DisconnectReason.restartRequired) { setTimeout(() => iniciarBot(), 1500); return; }
+      if (motivo === DisconnectReason.loggedOut || motivo === DisconnectReason.badSession) {
+        console.log('❌ WhatsApp cerró la sesión (o está dañada). La descarto y genero un QR nuevo para vincular.');
+        estado.ultimoQR = null; await descartarSesion(); programarReinicio(3000); return;
+      }
+      if (motivo === DisconnectReason.restartRequired) { programarReinicio(1500); return; }
+      if (motivo === DisconnectReason.connectionReplaced) {
+        // Otra instancia usa la misma sesión (por ejemplo, el despliegue anterior de Render). Reconectar sin pausa las pelea entre sí.
+        conflictosSesion++;
+        if (conflictosSesion > 3) { console.log('⚠️ Otra instancia sigue usando esta sesión. Dejo de reconectar; revisa que no haya dos bots corriendo.'); return; }
+        console.log(`⚠️ Sesión abierta en otro lugar. Reintento en 2 minutos (${conflictosSesion}/3).`); programarReinicio(120000); return;
+      }
       estado.intentosReconexion++;
-      setTimeout(() => iniciarBot(), calcularEsperaReconexion(estado.intentosReconexion));
+      programarReinicio(calcularEsperaReconexion(estado.intentosReconexion));
     }
   });
 
@@ -2161,91 +2311,51 @@ const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" 
       <stop offset="0.6" stop-color="#ff5fa8" stop-opacity="0.12"/>
       <stop offset="1" stop-color="#000" stop-opacity="0"/>
     </radialGradient>
-    <filter id="resplandor" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="7" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <filter id="sombra" x="-20%" y="-20%" width="140%" height="160%">
-      <feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#000" flood-opacity="0.65"/>
-    </filter>
-    <clipPath id="recorteTexto">
-      <text x="400" y="610" text-anchor="middle" class="titulo">SHIRLEY</text>
-    </clipPath>
-    <path id="estrella" d="M0,-22 C2,-6 6,-2 22,0 C6,2 2,6 0,22 C-2,6 -6,2 -22,0 C-6,-2 -2,-6 0,-22 Z"/>
   </defs>
 
   <style>
     .titulo { font-family: 'Montserrat','Segoe UI','Helvetica Neue',Arial,sans-serif; font-weight: 900; font-size: 118px; letter-spacing: 6px; }
     .ai { font-family: 'Montserrat','Segoe UI','Helvetica Neue',Arial,sans-serif; font-weight: 800; font-size: 50px; letter-spacing: 14px; }
     .firma { font-family: 'Segoe UI','Helvetica Neue',Arial,sans-serif; font-weight: 500; font-size: 27px; letter-spacing: 7px; }
-    .orbita1 { transform-origin: 400px 290px; animation: girar 4s linear infinite; }
-    .orbita2 { transform-origin: 400px 290px; animation: girar 4s linear infinite reverse; }
-    .pulso { transform-origin: 400px 290px; animation: latir 2s ease-in-out infinite; }
-    .trazo { stroke-dasharray: 560; animation: dibujar 4s ease-in-out infinite; }
-    .barrido { animation: pasar 4s ease-in-out infinite; }
-    .est { animation: titilar 2s ease-in-out infinite; }
-    .est2 { animation: titilar 2s ease-in-out infinite; animation-delay: -1s; }
-    .est3 { animation: titilar 4s ease-in-out infinite; animation-delay: -2.4s; }
-    .linea { animation: respirar 2s ease-in-out infinite; }
+    .orbita1 { transform-origin: 400px 290px; animation: girar 16s linear infinite; }
     @keyframes girar { to { transform: rotate(360deg); } }
-    @keyframes latir { 0%,100% { transform: scale(0.94); opacity: 0.75; } 50% { transform: scale(1.08); opacity: 1; } }
-    @keyframes dibujar { 0% { stroke-dashoffset: 560; } 45%,80% { stroke-dashoffset: 0; } 100% { stroke-dashoffset: -560; } }
-    @keyframes pasar { 0% { transform: translateX(-340px); } 60%,100% { transform: translateX(760px); } }
-    @keyframes titilar { 0%,100% { transform: scale(0.15); opacity: 0; } 50% { transform: scale(1); opacity: 1; } }
-    @keyframes respirar { 0%,100% { opacity: 0.45; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .orbita1 { animation: none; } }
   </style>
 
   <!-- Fondo metálico -->
   <rect x="8" y="8" width="784" height="784" rx="150" fill="url(#fondo)"/>
   <rect x="8" y="8" width="784" height="784" rx="150" fill="none" stroke="url(#cromo)" stroke-width="6"/>
   <rect x="26" y="26" width="748" height="748" rx="134" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
-  <circle cx="400" cy="290" r="250" fill="url(#halo)" class="pulso"/>
+  <circle cx="400" cy="290" r="250" fill="url(#halo)"/>
 
   <!-- Emblema -->
-  <g filter="url(#sombra)">
-    <circle cx="400" cy="290" r="190" fill="#0d1116" stroke="url(#cromo)" stroke-width="16"/>
+  <g><circle cx="400" cy="290" r="190" fill="#0d1116" stroke="url(#cromo)" stroke-width="16"/>
     <circle cx="400" cy="290" r="172" fill="none" stroke="#000" stroke-opacity="0.55" stroke-width="3"/>
   </g>
-  <g class="orbita1" filter="url(#resplandor)">
+  <g class="orbita1">
     <circle cx="400" cy="290" r="150" fill="none" stroke="url(#neon)" stroke-width="5" stroke-dasharray="26 18" stroke-linecap="round"/>
     <circle cx="400" cy="140" r="11" fill="#5fe3ff"/>
   </g>
-  <g class="orbita2" filter="url(#resplandor)">
-    <circle cx="400" cy="290" r="122" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="2" stroke-dasharray="3 14" stroke-linecap="round"/>
-    <circle cx="522" cy="290" r="9" fill="#ff5fa8"/>
-    <circle cx="278" cy="290" r="7" fill="#4a8dff"/>
-  </g>
   <!-- Letra S -->
-  <g filter="url(#resplandor)">
+  <g>
     <path d="M452 232 C452 188 348 188 348 244 C348 296 452 284 452 340 C452 394 348 392 348 346" fill="none" stroke="#0b0e12" stroke-width="40" stroke-linecap="round" opacity="0.6"/>
-    <path class="trazo" d="M452 232 C452 188 348 188 348 244 C348 296 452 284 452 340 C452 394 348 392 348 346" fill="none" stroke="url(#cromo)" stroke-width="28" stroke-linecap="round" pathLength="560"/>
+    <path d="M452 232 C452 188 348 188 348 244 C348 296 452 284 452 340 C452 394 348 392 348 346" fill="none" stroke="url(#cromo)" stroke-width="28" stroke-linecap="round"/>
   </g>
 
   <!-- Nombre -->
-  <g filter="url(#sombra)">
+  <g>
     <text x="400" y="610" text-anchor="middle" class="titulo" fill="url(#cromo)">SHIRLEY</text>
   </g>
-  <g clip-path="url(#recorteTexto)">
-    <rect class="barrido" x="0" y="500" width="150" height="130" fill="url(#brillo)" transform="skewX(-20)"/>
-  </g>
-  <g filter="url(#resplandor)">
+  <g>
     <text x="400" y="672" text-anchor="middle" class="ai" fill="url(#neon)">AI</text>
   </g>
 
   <!-- Firma -->
-  <g class="linea">
+  <g>
     <line x1="120" y1="722" x2="290" y2="722" stroke="url(#cromo)" stroke-width="2"/>
     <line x1="510" y1="722" x2="680" y2="722" stroke="url(#cromo)" stroke-width="2"/>
   </g>
   <text x="400" y="732" text-anchor="middle" class="firma" fill="#b9c2cc">by Albert Drak</text>
-
-  <!-- Destellos -->
-  <g fill="#ffffff" filter="url(#resplandor)">
-    <g transform="translate(590 130)"><use href="#estrella" class="est" style="transform-box:fill-box;transform-origin:center"/></g>
-  </g>
-  <g fill="#5fe3ff"><g transform="translate(205 175)"><use href="#estrella" class="est2" style="transform-box:fill-box;transform-origin:center"/></g></g>
-  <g fill="#ff9ccb"><g transform="translate(615 395)"><use href="#estrella" class="est3" style="transform-box:fill-box;transform-origin:center"/></g></g>
-  <g fill="#ffffff"><g transform="translate(170 420)"><use href="#estrella" class="est" style="transform-box:fill-box;transform-origin:center"/></g></g>
 </svg>
 `;
 
@@ -2266,69 +2376,41 @@ app.use((req, res, next) => {
   next();
 });
 
-const FUENTES_PANEL = '<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">';
-const TEXTURA_ACERO = "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9 0.012' numOctaves='3' seed='7'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.55 0'/></filter><rect width='300' height='300' filter='url(%23n)' opacity='0.55'/></svg>\")";
+const FUENTES_PANEL = '<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">';
 
+// Estilos ligeros: degradados fijos, sombras simples, sin texturas, filtros ni fondos fijos (lo que hacía lag en el celular).
 const CSS_METAL = `
-  :root { --acero1:#3b434d; --acero2:#262c34; --acero3:#171b21; --cromo:linear-gradient(180deg,#ffffff 0%,#b4bec9 42%,#59616b 52%,#d3dae1 100%); --led:#38e8ff; --rosa:#ff5fa8; --texto:#d7dee6; --tenue:#8d99a6; }
+  :root { --cromo: linear-gradient(180deg,#ffffff 0%,#b4bec9 45%,#59616b 55%,#d3dae1 100%); --texto: #d7dee6; --tenue: #8d99a6; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html { background: #12151a; }
-  body {
-    min-height: 100vh; color: var(--texto); font-family: 'Rajdhani','Segoe UI',system-ui,sans-serif; font-size: 16px;
-    background-image:
-      radial-gradient(1100px 520px at 12% -8%, rgba(110,165,255,.22), transparent 60%),
-      radial-gradient(900px 480px at 110% 6%, rgba(255,100,170,.13), transparent 55%),
-      ${TEXTURA_ACERO},
-      linear-gradient(180deg,#2d343d 0%,#1b2026 38%,#101318 100%);
-    background-blend-mode: normal, normal, soft-light, normal; background-attachment: fixed;
-  }
-  .placa {
-    position: relative; border-radius: 18px; padding: 22px;
-    border: 1px solid rgba(255,255,255,.13);
-    background:
-      radial-gradient(circle at 50% 50%, #eef2f6 0 1.4px, #8b95a0 2.4px, #2a3037 5px, transparent 5.6px) 9px 9px / 14px 14px no-repeat,
-      radial-gradient(circle at 50% 50%, #eef2f6 0 1.4px, #8b95a0 2.4px, #2a3037 5px, transparent 5.6px) calc(100% - 9px) 9px / 14px 14px no-repeat,
-      radial-gradient(circle at 50% 50%, #eef2f6 0 1.4px, #8b95a0 2.4px, #2a3037 5px, transparent 5.6px) 9px calc(100% - 9px) / 14px 14px no-repeat,
-      radial-gradient(circle at 50% 50%, #eef2f6 0 1.4px, #8b95a0 2.4px, #2a3037 5px, transparent 5.6px) calc(100% - 9px) calc(100% - 9px) / 14px 14px no-repeat,
-      ${TEXTURA_ACERO},
-      linear-gradient(145deg, var(--acero1) 0%, var(--acero2) 46%, var(--acero3) 100%);
-    background-blend-mode: normal, normal, normal, normal, soft-light, normal;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,.28), inset 0 -3px 8px rgba(0,0,0,.55), 0 14px 30px rgba(0,0,0,.55), 0 2px 0 rgba(0,0,0,.7);
-  }
-  .titulo-cromo { font-family: 'Orbitron',sans-serif; font-weight: 900; letter-spacing: 6px; background: var(--cromo); -webkit-background-clip: text; background-clip: text; color: transparent; filter: drop-shadow(0 3px 2px rgba(0,0,0,.7)); }
-  .grabado { font-family: 'Orbitron',sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #9aa6b3; text-shadow: 0 1px 0 rgba(255,255,255,.18), 0 -1px 0 rgba(0,0,0,.7); }
-  .btn { font-family: 'Orbitron',sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 1.5px; color: #e8edf2; cursor: pointer; text-decoration: none; padding: 12px 20px; border-radius: 10px; border: 1px solid rgba(0,0,0,.65);
-    background: linear-gradient(180deg,#6a737e 0%,#434b55 48%,#2f353d 52%,#3d444d 100%); text-shadow: 0 -1px 0 rgba(0,0,0,.7);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,.4), inset 0 -2px 3px rgba(0,0,0,.45), 0 4px 8px rgba(0,0,0,.5); transition: transform .12s, box-shadow .12s, filter .2s; }
-  .btn:hover { filter: brightness(1.15); box-shadow: inset 0 1px 0 rgba(255,255,255,.45), inset 0 -2px 3px rgba(0,0,0,.45), 0 4px 8px rgba(0,0,0,.5), 0 0 16px rgba(56,232,255,.35); }
-  .btn:active { transform: translateY(2px); box-shadow: inset 0 3px 6px rgba(0,0,0,.65), 0 1px 2px rgba(0,0,0,.5); }
-  .btn-rosa { background: linear-gradient(180deg,#a8507a 0%,#74355a 48%,#582745 52%,#6a3250 100%); }
-  input, textarea { width: 100%; font-family: 'Rajdhani',sans-serif; font-size: 16px; font-weight: 600; color: #e8f6ff; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(0,0,0,.7);
-    background: linear-gradient(180deg,#0c0f13,#161a20); box-shadow: inset 0 3px 8px rgba(0,0,0,.8), 0 1px 0 rgba(255,255,255,.14); outline: none; }
-  input:focus, textarea:focus { box-shadow: inset 0 3px 8px rgba(0,0,0,.8), 0 0 0 2px rgba(56,232,255,.45); }
+  body { min-height: 100vh; color: var(--texto); font-family: 'Rajdhani','Segoe UI',system-ui,sans-serif; font-size: 16px; background: linear-gradient(180deg,#2b323b 0%,#1a1f25 45%,#101318 100%); }
+  .placa { border-radius: 16px; padding: 22px; border: 1px solid rgba(255,255,255,.12); background: linear-gradient(145deg,#39414b 0%,#252b33 50%,#1a1e24 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 6px 14px rgba(0,0,0,.45); }
+  .titulo-cromo { font-family: 'Orbitron',sans-serif; font-weight: 900; letter-spacing: 5px; background: var(--cromo); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .grabado { font-family: 'Orbitron',sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #9aa6b3; }
+  .btn { font-family: 'Orbitron',sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 1.5px; color: #e8edf2; cursor: pointer; text-decoration: none; padding: 12px 20px; border-radius: 10px; border: 1px solid rgba(0,0,0,.65); background: linear-gradient(180deg,#5f6872 0%,#3a424b 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 3px 6px rgba(0,0,0,.4); }
+  .btn:active { transform: translateY(1px); }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 `;
-
-
 
 const CSS_INICIO = `
   body { display: flex; justify-content: center; }
-  .pagina { width: 100%; max-width: 900px; padding: 34px 18px 60px; display: grid; gap: 22px; }
-  .portada { text-align: center; padding: 34px 22px 30px; }
-  .portada img.hero { width: min(300px, 72vw); height: auto; border-radius: 15%; box-shadow: 0 20px 44px rgba(0,0,0,.65), 0 0 60px rgba(56,232,255,.12); }
-  .portada h1 { font-size: clamp(30px, 7vw, 52px); line-height: 1; margin: 22px 0 6px; }
-  .led-fila { display: inline-flex; align-items: center; gap: 12px; margin: 14px 0 24px; }
-  .led { width: 16px; height: 16px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff 0 8%, #6b7480 30%, #2a3037 100%); box-shadow: inset 0 -2px 3px rgba(0,0,0,.6), 0 0 0 3px #1a1e24, 0 0 0 4px rgba(255,255,255,.15); flex: none; }
-  .led.on { background: radial-gradient(circle at 35% 30%, #eaffff 0 10%, #38e8ff 35%, #0a7f95 100%); box-shadow: 0 0 14px #38e8ff, 0 0 30px rgba(56,232,255,.6), 0 0 0 3px #1a1e24, 0 0 0 4px rgba(255,255,255,.15); animation: parpadeo 2.4s ease-in-out infinite; }
-  @keyframes parpadeo { 0%,100% { opacity: 1; } 50% { opacity: .65; } }
-  .btn-vincular { display: inline-block; font-size: 16px; padding: 18px 44px; border-radius: 14px; letter-spacing: 3px; background: linear-gradient(180deg,#58e6ff 0%,#1ca6c4 48%,#0e7f99 52%,#16a0bd 100%); color: #031318; text-shadow: 0 1px 0 rgba(255,255,255,.4); box-shadow: inset 0 1px 0 rgba(255,255,255,.6), inset 0 -3px 5px rgba(0,0,0,.35), 0 8px 18px rgba(0,0,0,.5), 0 0 28px rgba(56,232,255,.35); }
-  .btn-vincular:hover { filter: brightness(1.12); }
-  .visor-fila { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 16px; }
-  .visor { text-align: center; padding: 16px 6px 12px; border-radius: 12px; border: 1px solid rgba(0,0,0,.8); background: linear-gradient(180deg, rgba(255,255,255,.07) 0%, transparent 38%), linear-gradient(180deg,#05080b,#0d1318); box-shadow: inset 0 4px 12px rgba(0,0,0,.9), inset 0 -1px 0 rgba(255,255,255,.08), 0 1px 0 rgba(255,255,255,.18); }
-  .visor .num { font-family: 'Orbitron',sans-serif; font-weight: 900; font-size: clamp(28px, 7vw, 50px); color: #8ff3ff; text-shadow: 0 0 10px rgba(56,232,255,.85), 0 0 26px rgba(56,232,255,.4); font-variant-numeric: tabular-nums; }
-  .visor .et { margin-top: 6px; }
-  .cat-titulo { margin: 22px 0 10px; font-family: 'Orbitron',sans-serif; font-size: 13px; letter-spacing: 2px; color: #c4ceda; text-shadow: 0 1px 0 rgba(0,0,0,.8); }
-  .cmd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
-  .cmd-card { padding: 10px 14px; border-radius: 10px; border: 1px solid rgba(0,0,0,.7); background: linear-gradient(180deg,#242a31,#181c22); box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 2px 4px rgba(0,0,0,.4); }
+  .pagina { width: 100%; max-width: 900px; padding: 28px 16px 50px; display: grid; gap: 18px; }
+  .portada { text-align: center; padding: 28px 18px 26px; }
+  .portada img.hero { width: min(240px, 62vw); height: auto; border-radius: 15%; }
+  .portada h1 { font-size: clamp(28px, 7vw, 48px); line-height: 1; margin: 20px 0 6px; }
+  .led-fila { display: inline-flex; align-items: center; gap: 10px; margin: 12px 0 22px; }
+  .led { width: 14px; height: 14px; border-radius: 50%; background: #4a525c; border: 2px solid #1a1e24; flex: none; }
+  .led.on { background: #38e8ff; box-shadow: 0 0 8px #38e8ff; }
+  .btn-vincular { display: inline-block; font-size: 15px; padding: 16px 40px; border-radius: 12px; letter-spacing: 3px; background: linear-gradient(180deg,#4fdcf5 0%,#169cb9 100%); color: #031318; box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 4px 10px rgba(0,0,0,.4); }
+  .visor-fila { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 14px; }
+  .visor { text-align: center; padding: 14px 4px 10px; border-radius: 12px; border: 1px solid rgba(0,0,0,.8); background: linear-gradient(180deg,#05080b,#0d1318); }
+  .visor .num { font-family: 'Orbitron',sans-serif; font-weight: 900; font-size: clamp(26px, 7vw, 46px); color: #8ff3ff; text-shadow: 0 0 6px rgba(56,232,255,.6); font-variant-numeric: tabular-nums; }
+  .visor { min-width: 0; }
+  .visor .et { margin-top: 6px; letter-spacing: 1px; font-size: 10px; }
+  .pagina > * { min-width: 0; }
+  .cat-titulo { margin: 20px 0 8px; font-family: 'Orbitron',sans-serif; font-size: 13px; letter-spacing: 2px; color: #c4ceda; }
+  .cmd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+  .cmd-card { padding: 9px 13px; border-radius: 10px; border: 1px solid rgba(0,0,0,.6); background: #1d2228; }
   .cmd-nombre { font-family: 'Orbitron',sans-serif; font-size: 12px; color: #8ff3ff; letter-spacing: 1px; }
   .cmd-desc { font-size: 14px; color: #8d99a6; margin-top: 3px; }
   .pie { text-align: center; color: #6f7b88; font-size: 13px; }
@@ -2367,16 +2449,18 @@ function paginaInicio() {
   <div class="pie">${escHtml(NOMBRE_BOT)} · v${escHtml(VERSION_BOT)}</div>
 </div>
 <script>
-  var base = 0, tomadoEn = Date.now();
+  var base = 0, tomadoEn = Date.now(), previo = '';
+  var el = { d: document.getElementById('d'), h: document.getElementById('h'), m: document.getElementById('m'), s: document.getElementById('s') };
   function dos(n) { return (n < 10 ? '0' : '') + n; }
   function pintarTiempo() {
+    if (document.hidden) return;
     var seg = Math.max(0, base + Math.floor((Date.now() - tomadoEn) / 1000));
-    document.getElementById('d').textContent = dos(Math.floor(seg / 86400));
-    document.getElementById('h').textContent = dos(Math.floor((seg % 86400) / 3600));
-    document.getElementById('m').textContent = dos(Math.floor((seg % 3600) / 60));
-    document.getElementById('s').textContent = dos(seg % 60);
+    var t = [dos(Math.floor(seg / 86400)), dos(Math.floor((seg % 86400) / 3600)), dos(Math.floor((seg % 3600) / 60)), dos(seg % 60)];
+    if (t.join() === previo) return; previo = t.join();
+    el.d.textContent = t[0]; el.h.textContent = t[1]; el.m.textContent = t[2]; el.s.textContent = t[3];
   }
   async function actualizar() {
+    if (document.hidden) return;
     try {
       var d = await (await fetch('/status')).json();
       base = d.uptimeSegundos; tomadoEn = Date.now();
@@ -2384,47 +2468,48 @@ function paginaInicio() {
       document.getElementById('estadoTxt').textContent = d.conectado ? 'CONECTADA' : 'DESCONECTADA · VINCULA WHATSAPP';
     } catch (e) {}
   }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { actualizar(); pintarTiempo(); } });
   setInterval(pintarTiempo, 1000); pintarTiempo();
-  setInterval(actualizar, 5000); actualizar();
+  setInterval(actualizar, 15000); actualizar();
 </script></body></html>`;
 }
 
 function paginaQR() {
   return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(NOMBRE_BOT)} · Vincular WhatsApp</title>${FUENTES_PANEL}
 <style>${CSS_METAL}
-  body { display: flex; align-items: center; justify-content: center; padding: 24px; }
-  .caja { width: 100%; max-width: 460px; text-align: center; }
-  .caja img.logo { width: 96px; height: 96px; border-radius: 24px; box-shadow: 0 10px 22px rgba(0,0,0,.6); }
-  .caja h1 { font-size: 26px; margin: 12px 0 4px; }
-  .marco { position: relative; width: 280px; height: 280px; margin: 22px auto 16px; padding: 12px; border-radius: 18px; background: #fff; box-shadow: 0 0 0 4px #1a1e24, 0 0 0 5px rgba(255,255,255,.25), 0 0 30px rgba(56,232,255,.35); overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .caja { width: 100%; max-width: 440px; text-align: center; }
+  .caja img.logo { width: 84px; height: 84px; border-radius: 22px; }
+  .caja h1 { font-size: 24px; margin: 10px 0 4px; }
+  .marco { width: 270px; height: 270px; margin: 20px auto 14px; padding: 10px; border-radius: 16px; background: #fff; border: 3px solid #1a1e24; }
   .marco img { width: 100%; height: 100%; display: block; }
-  .barrido { position: absolute; left: 0; right: 0; height: 3px; background: linear-gradient(90deg, transparent, #38e8ff, transparent); box-shadow: 0 0 12px #38e8ff; animation: bajar 2.4s ease-in-out infinite; }
-  @keyframes bajar { 0% { top: 6%; } 50% { top: 92%; } 100% { top: 6%; } }
-  .estado { font-family: 'Orbitron',sans-serif; font-weight: 700; font-size: 13px; letter-spacing: 2px; margin-bottom: 14px; }
-  ol { text-align: left; margin: 14px auto 18px; max-width: 340px; padding-left: 22px; color: #b9c4d0; line-height: 1.6; }
-  .vacio { padding: 60px 10px; color: #9aa6b3; }
+  .estado { font-family: 'Orbitron',sans-serif; font-weight: 700; font-size: 12px; letter-spacing: 2px; margin-bottom: 14px; }
+  ol { text-align: left; margin: 12px auto 18px; max-width: 330px; padding-left: 22px; color: #b9c4d0; line-height: 1.6; }
+  .vacio { padding: 50px 10px; color: #9aa6b3; }
 </style></head><body>
 <div class="placa caja">
   <img class="logo" src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
   <h1 class="titulo-cromo">VINCULAR WHATSAPP</h1>
   <div class="grabado">${escHtml(NOMBRE_BOT)}</div>
-  <div id="marco" class="marco" style="display:none"><img id="qr" alt="QR"><div class="barrido"></div></div>
+  <div id="marco" class="marco" style="display:none"><img id="qr" alt="QR"></div>
   <div id="vacio" class="vacio">Esperando el código QR…</div>
   <div id="estado" class="estado grabado">GENERANDO CÓDIGO</div>
   <ol><li>Abre WhatsApp en el teléfono del bot.</li><li>Entra a <b>Dispositivos vinculados</b>.</li><li>Toca <b>Vincular un dispositivo</b> y escanea.</li></ol>
   <a class="btn" href="/">VOLVER</a>
 </div>
 <script>
+  var qrActual = '', marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado'), img = document.getElementById('qr');
   async function revisar() {
+    if (document.hidden) return;
     try {
       var d = await (await fetch('/qr-data')).json();
-      var marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado');
-      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; }
-      else if (d.qr) { document.getElementById('qr').src = d.qr; marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; }
-      else { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = 'Esperando el código QR…'; est.textContent = 'GENERANDO CÓDIGO'; }
+      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; qrActual = ''; }
+      else if (d.qr) { if (d.qr !== qrActual) { img.src = d.qr; qrActual = d.qr; } marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; }
+      else { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = 'Esperando el código QR…'; est.textContent = 'GENERANDO CÓDIGO'; qrActual = ''; }
     } catch (e) {}
   }
-  setInterval(revisar, 3000); revisar();
+  document.addEventListener('visibilitychange', revisar);
+  setInterval(revisar, 4000); revisar();
 </script></body></html>`;
 }
 
