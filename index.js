@@ -189,11 +189,110 @@ async function descargarVideoTiktok(url) {
   catch (err) { return await descargarVideoTiktokConAPI(url); }
 }
 
+// ── TikTok: publicaciones de fotos → un VIDEO con las fotos y su música ──
+const MAX_IMAGENES_SLIDESHOW = 35;
+const FILTRO_DIAPOSITIVA = '[0:v]split[a][b];[a]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=24:3,eq=brightness=-0.08[bg];[b]scale=720:1280:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2';
+let colaSlideshow = Promise.resolve();
+
+function hostPublicoSeguro(u) {
+  const host = u.hostname.toLowerCase();
+  if (u.protocol !== 'https:' || u.username || u.password) return false;
+  if (host === 'localhost' || host.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(host) || /\.(local|internal|lan)$/.test(host)) return false;
+  return true;
+}
+// Descarga con tope de tamaño, solo https a hosts públicos y redirecciones revisadas una por una.
+async function descargarArchivoLimitado(urlTexto, destino, maxBytes) {
+  let url = urlTexto;
+  for (let saltos = 0; saltos < 4; saltos++) {
+    let u; try { u = new URL(url); } catch { throw new Error('url_invalida'); }
+    if (!hostPublicoSeguro(u)) throw new Error('url_no_permitida');
+    const res = await fetch(u.toString(), { redirect: 'manual', signal: AbortSignal.timeout(40000), headers: { 'User-Agent': 'Mozilla/5.0' } });
+    const destinoRedir = res.status >= 300 && res.status < 400 && res.headers && res.headers.get ? res.headers.get('location') : null;
+    if (destinoRedir) { url = new URL(destinoRedir, u).toString(); continue; }
+    if (!res.ok) throw new Error('http_' + res.status);
+    if (Number((res.headers && res.headers.get && res.headers.get('content-length')) || 0) > maxBytes) throw new Error('archivo_grande');
+    const partes = []; let total = 0;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const lector = res.body.getReader();
+      for (;;) { const { done, value } = await lector.read(); if (done) break; total += value.length; if (total > maxBytes) { try { await lector.cancel(); } catch {} throw new Error('archivo_grande'); } partes.push(Buffer.from(value)); }
+    } else { const b = Buffer.from(await res.arrayBuffer()); if (b.length > maxBytes) throw new Error('archivo_grande'); partes.push(b); }
+    fs.writeFileSync(destino, Buffer.concat(partes)); return;
+  }
+  throw new Error('demasiadas_redirecciones');
+}
+function duracionMedia(ruta) {
+  return new Promise(resolve => {
+    execFile(RUTA_FFMPEG_BIN, ['-hide_banner', '-i', ruta], { timeout: 20000 }, (err, stdout, stderr) => {
+      const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(String(stderr || ''));
+      resolve(m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + parseFloat(m[3]) : 0);
+    });
+  });
+}
+
+async function construirVideoSlideshow(urlsImagenes, urlAudio) {
+  const id = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  const dir = path.join(__dirname, `temp_tiktok_slides_${id}`);
+  const salida = path.join(__dirname, `temp_tiktok_${id}_fotos.mp4`);
+  fs.mkdirSync(dir);
+  try {
+    const fotos = [];
+    const lista = (urlsImagenes || []).filter(u => typeof u === 'string').slice(0, MAX_IMAGENES_SLIDESHOW);
+    for (let i = 0; i < lista.length; i++) {
+      const crudo = path.join(dir, `raw_${i}`); const diapo = path.join(dir, `s_${String(i).padStart(3, '0')}.jpg`);
+      try {
+        await descargarArchivoLimitado(lista[i], crudo, 12 * 1024 * 1024);
+        await ejecutarArchivo(RUTA_FFMPEG_BIN, ['-y', '-i', crudo, '-filter_complex', FILTRO_DIAPOSITIVA, '-frames:v', '1', '-update', '1', '-q:v', '3', diapo], { timeout: 30000 });
+        fotos.push(path.basename(diapo));
+      } catch (err) { console.log(`⚠️ Foto ${i + 1} omitida:`, String(err.message).slice(0, 100)); }
+      finally { if (fs.existsSync(crudo)) { try { fs.unlinkSync(crudo); } catch {} } }
+    }
+    if (!fotos.length) throw new Error('sin_imagenes');
+
+    let audio = null; let duracionAudio = 0;
+    if (urlAudio) {
+      try { const ruta = path.join(dir, 'musica'); await descargarArchivoLimitado(urlAudio, ruta, 20 * 1024 * 1024); duracionAudio = await duracionMedia(ruta); if (duracionAudio > 0) audio = ruta; }
+      catch (err) { console.log('⚠️ No pude bajar la música:', String(err.message).slice(0, 100)); }
+    }
+    const n = fotos.length;
+    let porFoto = audio ? Math.min(5, Math.max(2.5, duracionAudio / n)) : 3; // la música marca el ritmo
+    porFoto = Math.min(porFoto, Math.max(2, 90 / n)); // el video no pasa de ~90 s
+    const total = Math.round(n * porFoto * 10) / 10;
+    fs.writeFileSync(path.join(dir, 'lista.txt'), fotos.map(f => `file '${f}'\nduration ${porFoto}`).join('\n') + `\nfile '${fotos[n - 1]}'\n`);
+
+    const codificar = async (crf, fps) => {
+      const args = ['-y', '-f', 'concat', '-safe', '0', '-i', path.join(dir, 'lista.txt')];
+      if (audio) args.push('-stream_loop', '-1', '-i', audio);
+      args.push('-t', String(total), '-vf', `fps=${fps},format=yuv420p`, '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-crf', String(crf));
+      if (audio) args.push('-map', '0:v', '-map', '1:a', '-c:a', 'aac', '-b:a', '128k'); else args.push('-an');
+      args.push('-movflags', '+faststart', salida);
+      await ejecutarArchivo(RUTA_FFMPEG_BIN, args, { timeout: 240000 });
+    };
+    await codificar(27, 15);
+    if (fs.statSync(salida).size > 15 * 1024 * 1024) await codificar(34, 12); // WhatsApp acepta ~16 MB de video
+    return salida;
+  } catch (err) { if (fs.existsSync(salida)) { try { fs.unlinkSync(salida); } catch {} } throw err; }
+  finally { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
+}
+// Se arma de a uno por vez para no saturar la CPU del plan gratuito.
+function crearVideoSlideshow(urlsImagenes, urlAudio) {
+  const p = colaSlideshow.then(() => construirVideoSlideshow(urlsImagenes, urlAudio), () => construirVideoSlideshow(urlsImagenes, urlAudio));
+  colaSlideshow = p.catch(() => {});
+  return p;
+}
+
 async function enviarResultadoTiktok(sock, jidDestino, resultado) {
   const captionLimpio = '🎥 ¡Aquí está tu video! ✨';
   if (resultado.tipo === 'archivo') { await sock.sendMessage(jidDestino, { video: { url: resultado.ruta }, caption: captionLimpio }); return; }
   if (resultado.tipo === 'video_url') { await sock.sendMessage(jidDestino, { video: { url: resultado.url }, caption: captionLimpio }); return; }
   if (resultado.tipo === 'slideshow') {
+    let rutaVideoFotos = null;
+    try {
+      await sock.sendMessage(jidDestino, { text: '📸 Es una publicación de fotos: te la preparo en video con su música 🎶' });
+      rutaVideoFotos = await crearVideoSlideshow(resultado.imagenes, resultado.audio);
+      await sock.sendMessage(jidDestino, { video: { url: rutaVideoFotos }, caption: captionLimpio, mimetype: 'video/mp4' });
+      return;
+    } catch (err) { console.log('⚠️ No pude armar el video de fotos, las mando sueltas:', String(err.message).slice(0, 120)); }
+    finally { if (rutaVideoFotos && fs.existsSync(rutaVideoFotos)) { try { fs.unlinkSync(rutaVideoFotos); } catch {} } }
     await sock.sendMessage(jidDestino, { text: `📸 Publicación de fotos — te mando ${resultado.imagenes.length} imagen(es) 💕` });
     let enviadas = 0;
     for (const imgUrl of resultado.imagenes.slice(0, 15)) { try { await sock.sendMessage(jidDestino, { image: { url: imgUrl } }); enviadas++; } catch (err) {} }
@@ -2043,7 +2142,10 @@ async function respaldarSesion(forzar = false) {
   try {
     const plano = zlib.gzipSync(Buffer.from(JSON.stringify(empaquetarSesion())));
     const hash = crypto.createHash('sha256').update(plano).digest('hex');
-    if (hash === ultimoHashRespaldo) return; // sin cambios desde el último respaldo
+    if (hash === ultimoHashRespaldo) {
+      if (await githubShaRespaldo()) return; // sin cambios y el respaldo sigue en GitHub
+      console.log('ℹ️ El respaldo ya no estaba en GitHub (¿lo borraste?). Lo vuelvo a crear.');
+    }
     for (let intento = 0; intento < 2; intento++) {
       const sha = await githubShaRespaldo();
       const res = await fetch(urlRespaldoGithub(), { method: 'PUT', headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: `Respaldo de sesión — ${new Date().toISOString()}`, content: cifrarRespaldo(plano, clave).toString('base64'), branch: GITHUB_RAMA, ...(sha ? { sha } : {}) }) });
@@ -2097,12 +2199,43 @@ process.on('SIGTERM', () => cerrarLimpio('SIGTERM'));
 process.on('SIGINT', () => cerrarLimpio('SIGINT'));
 setInterval(() => respaldarSesion(), 10 * 60 * 1000).unref(); // los cambios de claves no siempre avisan: se revisa cada 10 min
 
+// Si el servidor se apaga justo mientras se escribe creds.json, queda corrupto y WhatsApp lo toma como sesión dañada.
+// Se guarda una copia sana tras cada guardado y se usa para reparar al arrancar.
+function guardarCopiaCreds() {
+  try { if (sesionLocalValida()) fs.copyFileSync(path.join(RUTA_SESION, 'creds.json'), path.join(RUTA_SESION, 'creds.bak.json')); } catch {}
+}
+function repararCredsSiHaceFalta() {
+  if (sesionLocalValida()) return;
+  const copia = path.join(RUTA_SESION, 'creds.bak.json');
+  try { JSON.parse(fs.readFileSync(copia, 'utf-8')); fs.copyFileSync(copia, path.join(RUTA_SESION, 'creds.json')); console.log('🩹 creds.json estaba dañado: lo reparé con la copia de seguridad.'); } catch { /* sin copia útil */ }
+}
+const SESIONES_MUERTAS = [DisconnectReason.loggedOut, DisconnectReason.badSession, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch].filter(x => typeof x === 'number');
+
 // ═══════════ CICLO DE CONEXIÓN (reconexión robusta) ═══════════
 let iniciandoBot = false; let arranquePesadoHecho = false; let temporizadorReinicio = null; let conflictosSesion = 0;
 function programarReinicio(ms) {
   if (temporizadorReinicio) clearTimeout(temporizadorReinicio);
   temporizadorReinicio = setTimeout(() => { temporizadorReinicio = null; iniciarBot(); }, ms);
 }
+// Vigilante: cada minuto revisa que el bot esté conectado o tenga un reintento en marcha.
+let desconectadoDesde = 0; let reiniciosVigilante = 0;
+setInterval(async () => {
+  try {
+    if (estado.conectado) { desconectadoDesde = 0; return; }
+    if (!desconectadoDesde) desconectadoDesde = Date.now();
+    if (iniciandoBot || temporizadorReinicio || estado.ultimoQR) return; // ya hay un reintento programado o esperan que se escanee el QR
+    const minutos = (Date.now() - desconectadoDesde) / 60000;
+    if (minutos >= 12 && (estado.intentosReconexion >= 5 || reiniciosVigilante >= 3) && conflictosSesion === 0) {
+      console.log(`🆕 ${Math.round(minutos)} min sin conexión: descarto la sesión y genero un QR nuevo para vincular.`);
+      await descartarSesion(); estado.ultimoQR = null; desconectadoDesde = Date.now(); estado.intentosReconexion = 0; reiniciosVigilante = 0; programarReinicio(500);
+    } else if (minutos >= 3) {
+      reiniciosVigilante++;
+      console.log(`⏱️ ${Math.round(minutos)} min desconectada y sin reintento pendiente: reinicio la conexión.`);
+      programarReinicio(500);
+    }
+  } catch (err) { console.log('⚠️ Error en el vigilante de conexión:', err.message); }
+}, 60 * 1000).unref();
+
 // Envoltorio: cualquier error al iniciar (red caída, GitHub, etc.) reintenta en vez de dejar el bot muerto.
 async function iniciarBot() {
   if (iniciandoBot) return;
@@ -2122,6 +2255,7 @@ async function iniciarBotInterno() {
 
   if (!nubeInicializada) { await inicializarNubeIntegrantes(); await inicializarNubePropietarios(); nubeInicializada = true; }
 
+  repararCredsSiHaceFalta();
   await restaurarSesionSiHaceFalta();
   if (sockActivo) { try { sockActivo.end(undefined); } catch {} } // se cierra el socket anterior para no dejar conexiones duplicadas
   const { state, saveCreds } = await useMultiFileAuthState(RUTA_SESION);
@@ -2131,18 +2265,18 @@ async function iniciarBotInterno() {
   const sock = makeWASocket({ auth: state, version, printQRInTerminal: false, browser: [NOMBRE_BOT, 'Chrome', '2.0.0'], syncFullHistory: false, markOnlineOnConnect: true, keepAliveIntervalMs: 25000, connectTimeoutMs: 60000, defaultQueryTimeoutMs: 60000, getMessage: async (key) => almacenMensajes.get(key.id) || undefined, logger: pino({ level: 'error' }) });
 
   sockActivo = sock;
-  sock.ev.on('creds.update', async () => { try { await saveCreds(); } catch (err) { console.log('⚠️ Error guardando credenciales:', err.message); } programarRespaldo(30000); });
+  sock.ev.on('creds.update', async () => { try { await saveCreds(); guardarCopiaCreds(); } catch (err) { console.log('⚠️ Error guardando credenciales:', err.message); } programarRespaldo(30000); });
   registrarBienvenidasYDespedidas(sock);
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, qr, lastDisconnect } = update;
     if (qr) { estado.ultimoQR = await QRCode.toDataURL(qr); qrcodeTerminal.generate(qr, { small: true }); }
-    if (connection === 'open') { estado.conectado = true; estado.intentosReconexion = 0; conflictosSesion = 0; programarRespaldo(20000); estado.ultimoQR = null; IDENTIFICADORES_BOT_CACHE = obtenerIdentificadoresBot(sock); console.log('\n✅ BOT CONECTADO Y LISTO ✅'); }
+    if (connection === 'open') { estado.conectado = true; estado.intentosReconexion = 0; conflictosSesion = 0; reiniciosVigilante = 0; programarRespaldo(20000); estado.ultimoQR = null; IDENTIFICADORES_BOT_CACHE = obtenerIdentificadoresBot(sock); console.log('\n✅ BOT CONECTADO Y LISTO ✅'); }
     if (connection === 'close') {
-      estado.conectado = false;
+      estado.conectado = false; estado.ultimoQR = null;
       const motivo = lastDisconnect?.error?.output?.statusCode;
       estado.ultimoError = lastDisconnect?.error?.message || 'Desconocido';
-      if (motivo === DisconnectReason.loggedOut || motivo === DisconnectReason.badSession) {
+      if (SESIONES_MUERTAS.includes(motivo)) {
         console.log('❌ WhatsApp cerró la sesión (o está dañada). La descarto y genero un QR nuevo para vincular.');
         estado.ultimoQR = null; await descartarSesion(); programarReinicio(3000); return;
       }
@@ -2150,8 +2284,12 @@ async function iniciarBotInterno() {
       if (motivo === DisconnectReason.connectionReplaced) {
         // Otra instancia usa la misma sesión (por ejemplo, el despliegue anterior de Render). Reconectar sin pausa las pelea entre sí.
         conflictosSesion++;
-        if (conflictosSesion > 3) { console.log('⚠️ Otra instancia sigue usando esta sesión. Dejo de reconectar; revisa que no haya dos bots corriendo.'); return; }
-        console.log(`⚠️ Sesión abierta en otro lugar. Reintento en 2 minutos (${conflictosSesion}/3).`); programarReinicio(120000); return;
+        const espera = conflictosSesion > 3 ? 10 * 60 * 1000 : 2 * 60 * 1000; // nunca se rinde: sigue intentando más despacio
+        console.log(`⚠️ Sesión abierta en otro lugar (¿dos bots a la vez?). Reintento en ${espera / 60000} min.`); programarReinicio(espera); return;
+      }
+      if (motivo === DisconnectReason.timedOut) {
+        // El QR expiró sin que lo escanearan (o la red tardó): se genera otro enseguida.
+        estado.intentosReconexion++; programarReinicio(Math.min(2500 * estado.intentosReconexion, 15000)); return;
       }
       estado.intentosReconexion++;
       programarReinicio(calcularEsperaReconexion(estado.intentosReconexion));
@@ -2281,81 +2419,16 @@ function generarHtmlComandos() {
   `).join('');
 }
 
-const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800" role="img" aria-label="Shirley AI">
-  <title>Shirley AI</title>
+const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300" width="300" height="300" role="img" aria-label="Shirley AI">
   <defs>
-    <radialGradient id="fondo" cx="50%" cy="38%" r="75%">
-      <stop offset="0" stop-color="#2f3640"/>
-      <stop offset="0.55" stop-color="#14181e"/>
-      <stop offset="1" stop-color="#07090c"/>
-    </radialGradient>
-    <linearGradient id="cromo" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="0.38" stop-color="#aab4bf"/>
-      <stop offset="0.52" stop-color="#4b535d"/>
-      <stop offset="0.7" stop-color="#cfd7df"/>
-      <stop offset="1" stop-color="#7a8591"/>
-    </linearGradient>
-    <linearGradient id="neon" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#5fe3ff"/>
-      <stop offset="0.55" stop-color="#4a8dff"/>
-      <stop offset="1" stop-color="#ff5fa8"/>
-    </linearGradient>
-    <linearGradient id="brillo" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#fff" stop-opacity="0"/>
-      <stop offset="0.5" stop-color="#fff" stop-opacity="0.95"/>
-      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
-      <stop offset="0" stop-color="#5fb8ff" stop-opacity="0.55"/>
-      <stop offset="0.6" stop-color="#ff5fa8" stop-opacity="0.12"/>
-      <stop offset="1" stop-color="#000" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c6bff"/><stop offset="1" stop-color="#f472b6"/></linearGradient>
+    <linearGradient id="luz" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/><stop offset="0.6" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+    <path id="chispa" d="M0,-22 C2,-6 6,-2 22,0 C6,2 2,6 0,22 C-2,6 -6,2 -22,0 C-6,-2 -2,-6 0,-22 Z"/>
   </defs>
-
-  <style>
-    .titulo { font-family: 'Montserrat','Segoe UI','Helvetica Neue',Arial,sans-serif; font-weight: 900; font-size: 118px; letter-spacing: 6px; }
-    .ai { font-family: 'Montserrat','Segoe UI','Helvetica Neue',Arial,sans-serif; font-weight: 800; font-size: 50px; letter-spacing: 14px; }
-    .firma { font-family: 'Segoe UI','Helvetica Neue',Arial,sans-serif; font-weight: 500; font-size: 27px; letter-spacing: 7px; }
-    .orbita1 { transform-origin: 400px 290px; animation: girar 16s linear infinite; }
-    @keyframes girar { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) { .orbita1 { animation: none; } }
-  </style>
-
-  <!-- Fondo metálico -->
-  <rect x="8" y="8" width="784" height="784" rx="150" fill="url(#fondo)"/>
-  <rect x="8" y="8" width="784" height="784" rx="150" fill="none" stroke="url(#cromo)" stroke-width="6"/>
-  <rect x="26" y="26" width="748" height="748" rx="134" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
-  <circle cx="400" cy="290" r="250" fill="url(#halo)"/>
-
-  <!-- Emblema -->
-  <g><circle cx="400" cy="290" r="190" fill="#0d1116" stroke="url(#cromo)" stroke-width="16"/>
-    <circle cx="400" cy="290" r="172" fill="none" stroke="#000" stroke-opacity="0.55" stroke-width="3"/>
-  </g>
-  <g class="orbita1">
-    <circle cx="400" cy="290" r="150" fill="none" stroke="url(#neon)" stroke-width="5" stroke-dasharray="26 18" stroke-linecap="round"/>
-    <circle cx="400" cy="140" r="11" fill="#5fe3ff"/>
-  </g>
-  <!-- Letra S -->
-  <g>
-    <path d="M452 232 C452 188 348 188 348 244 C348 296 452 284 452 340 C452 394 348 392 348 346" fill="none" stroke="#0b0e12" stroke-width="40" stroke-linecap="round" opacity="0.6"/>
-    <path d="M452 232 C452 188 348 188 348 244 C348 296 452 284 452 340 C452 394 348 392 348 346" fill="none" stroke="url(#cromo)" stroke-width="28" stroke-linecap="round"/>
-  </g>
-
-  <!-- Nombre -->
-  <g>
-    <text x="400" y="610" text-anchor="middle" class="titulo" fill="url(#cromo)">SHIRLEY</text>
-  </g>
-  <g>
-    <text x="400" y="672" text-anchor="middle" class="ai" fill="url(#neon)">AI</text>
-  </g>
-
-  <!-- Firma -->
-  <g>
-    <line x1="120" y1="722" x2="290" y2="722" stroke="url(#cromo)" stroke-width="2"/>
-    <line x1="510" y1="722" x2="680" y2="722" stroke="url(#cromo)" stroke-width="2"/>
-  </g>
-  <text x="400" y="732" text-anchor="middle" class="firma" fill="#b9c2cc">by Albert Drak</text>
+  <rect width="300" height="300" rx="88" fill="url(#g)"/>
+  <rect width="300" height="300" rx="88" fill="url(#luz)"/>
+  <path d="M216 98 C216 50 84 50 84 112 C84 172 216 156 216 222 C216 284 82 284 82 232" fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round" transform="translate(0 -12)"/>
+  <g transform="translate(258 52)"><use href="#chispa" fill="#ffffff" transform="scale(1.25)"/></g>
 </svg>
 `;
 
@@ -2376,59 +2449,60 @@ app.use((req, res, next) => {
   next();
 });
 
-const FUENTES_PANEL = '<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">';
+const FUENTES_PANEL = '<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@800&display=swap" rel="stylesheet">';
 
-// Estilos ligeros: degradados fijos, sombras simples, sin texturas, filtros ni fondos fijos (lo que hacía lag en el celular).
+// Estilo limpio y moderno: fondo plano con un solo degradado fijo, tarjetas con borde fino y casi sin sombras.
+// Sin animaciones, filtros, texturas ni fondos fijos (así no se traba en el celular).
 const CSS_METAL = `
-  :root { --cromo: linear-gradient(180deg,#ffffff 0%,#b4bec9 45%,#59616b 55%,#d3dae1 100%); --texto: #d7dee6; --tenue: #8d99a6; }
+  :root { --bg: #0b0d12; --card: #12151c; --card2: #181c26; --borde: rgba(255,255,255,.07); --texto: #e8eaf0; --tenue: #8b93a7; --ac1: #7c6bff; --ac2: #f472b6; --ok: #34d399; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html { background: #12151a; }
-  body { min-height: 100vh; color: var(--texto); font-family: 'Rajdhani','Segoe UI',system-ui,sans-serif; font-size: 16px; background: linear-gradient(180deg,#2b323b 0%,#1a1f25 45%,#101318 100%); }
-  .placa { border-radius: 16px; padding: 22px; border: 1px solid rgba(255,255,255,.12); background: linear-gradient(145deg,#39414b 0%,#252b33 50%,#1a1e24 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 6px 14px rgba(0,0,0,.45); }
-  .titulo-cromo { font-family: 'Orbitron',sans-serif; font-weight: 900; letter-spacing: 5px; background: var(--cromo); -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .grabado { font-family: 'Orbitron',sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #9aa6b3; }
-  .btn { font-family: 'Orbitron',sans-serif; font-size: 12px; font-weight: 700; letter-spacing: 1.5px; color: #e8edf2; cursor: pointer; text-decoration: none; padding: 12px 20px; border-radius: 10px; border: 1px solid rgba(0,0,0,.65); background: linear-gradient(180deg,#5f6872 0%,#3a424b 100%); box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 3px 6px rgba(0,0,0,.4); }
-  .btn:active { transform: translateY(1px); }
+  html { background: var(--bg); }
+  body { min-height: 100vh; color: var(--texto); font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif; font-size: 15px; line-height: 1.5; background: radial-gradient(900px 380px at 50% -140px, rgba(124,107,255,.22), transparent 70%), var(--bg); }
+  .placa { background: var(--card); border: 1px solid var(--borde); border-radius: 22px; padding: 22px; }
+  .titulo-cromo { font-family: 'Manrope', 'Inter', sans-serif; font-weight: 800; letter-spacing: -.5px; color: #f3f4f8; }
+  .grabado { font-size: 11px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: var(--tenue); }
+  .btn { display: inline-block; font-family: inherit; font-size: 14px; font-weight: 600; color: #e8eaf0; cursor: pointer; text-decoration: none; padding: 12px 22px; border-radius: 14px; border: 1px solid var(--borde); background: var(--card2); }
+  .btn:active { opacity: .8; }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 `;
 
 const CSS_INICIO = `
   body { display: flex; justify-content: center; }
-  .pagina { width: 100%; max-width: 900px; padding: 28px 16px 50px; display: grid; gap: 18px; }
-  .portada { text-align: center; padding: 28px 18px 26px; }
-  .portada img.hero { width: min(240px, 62vw); height: auto; border-radius: 15%; }
-  .portada h1 { font-size: clamp(28px, 7vw, 48px); line-height: 1; margin: 20px 0 6px; }
-  .led-fila { display: inline-flex; align-items: center; gap: 10px; margin: 12px 0 22px; }
-  .led { width: 14px; height: 14px; border-radius: 50%; background: #4a525c; border: 2px solid #1a1e24; flex: none; }
-  .led.on { background: #38e8ff; box-shadow: 0 0 8px #38e8ff; }
-  .btn-vincular { display: inline-block; font-size: 15px; padding: 16px 40px; border-radius: 12px; letter-spacing: 3px; background: linear-gradient(180deg,#4fdcf5 0%,#169cb9 100%); color: #031318; box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 4px 10px rgba(0,0,0,.4); }
-  .visor-fila { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 14px; }
-  .visor { text-align: center; padding: 14px 4px 10px; border-radius: 12px; border: 1px solid rgba(0,0,0,.8); background: linear-gradient(180deg,#05080b,#0d1318); }
-  .visor .num { font-family: 'Orbitron',sans-serif; font-weight: 900; font-size: clamp(26px, 7vw, 46px); color: #8ff3ff; text-shadow: 0 0 6px rgba(56,232,255,.6); font-variant-numeric: tabular-nums; }
-  .visor { min-width: 0; }
-  .visor .et { margin-top: 6px; letter-spacing: 1px; font-size: 10px; }
+  .pagina { width: 100%; max-width: 860px; padding: 26px 16px 48px; display: grid; gap: 14px; }
   .pagina > * { min-width: 0; }
-  .cat-titulo { margin: 20px 0 8px; font-family: 'Orbitron',sans-serif; font-size: 13px; letter-spacing: 2px; color: #c4ceda; }
+  .portada { text-align: center; padding: 30px 20px 28px; }
+  .portada img.hero { width: min(112px, 30vw); height: auto; border-radius: 26px; }
+  .portada h1 { font-size: clamp(30px, 8vw, 44px); line-height: 1.05; margin: 18px 0 4px; }
+  .portada p { color: var(--tenue); }
+  .estado-chip { display: inline-flex; align-items: center; gap: 8px; margin: 16px 0 22px; padding: 7px 14px; border-radius: 999px; background: var(--card2); border: 1px solid var(--borde); font-size: 12px; font-weight: 600; letter-spacing: .08em; color: var(--tenue); }
+  .led { width: 8px; height: 8px; border-radius: 50%; background: #ef6b73; flex: none; }
+  .led.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
+  .btn-vincular { display: inline-block; text-decoration: none; font-size: 15px; font-weight: 700; padding: 15px 34px; border-radius: 16px; color: #fff; background: linear-gradient(135deg, var(--ac1), var(--ac2)); border: 0; }
+  .visor-fila { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 14px; }
+  .visor { min-width: 0; text-align: center; padding: 16px 4px 12px; border-radius: 16px; background: var(--card2); border: 1px solid var(--borde); }
+  .visor .num { font-size: clamp(26px, 8vw, 40px); font-weight: 700; color: #fff; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .visor .et { margin-top: 6px; font-size: 10px; letter-spacing: .08em; }
+  .cat-titulo { margin: 20px 0 8px; font-size: 13px; font-weight: 700; color: #c9cedb; }
   .cmd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
-  .cmd-card { padding: 9px 13px; border-radius: 10px; border: 1px solid rgba(0,0,0,.6); background: #1d2228; }
-  .cmd-nombre { font-family: 'Orbitron',sans-serif; font-size: 12px; color: #8ff3ff; letter-spacing: 1px; }
-  .cmd-desc { font-size: 14px; color: #8d99a6; margin-top: 3px; }
-  .pie { text-align: center; color: #6f7b88; font-size: 13px; }
-  @media (max-width: 560px) { .visor-fila { gap: 8px; } }
+  .cmd-card { padding: 10px 14px; border-radius: 14px; background: var(--card2); border: 1px solid var(--borde); }
+  .cmd-nombre { font-size: 12.5px; font-weight: 600; color: #a99dff; }
+  .cmd-desc { font-size: 13px; color: var(--tenue); margin-top: 2px; }
+  .pie { text-align: center; color: #5d6578; font-size: 12px; }
 `;
 
 function paginaInicio() {
   return `<!DOCTYPE html>
 <html lang="es"><head><meta charset="UTF-8"><title>${escHtml(NOMBRE_BOT)}</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">${FUENTES_PANEL}
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0b0d12">${FUENTES_PANEL}
 <style>${CSS_METAL}${CSS_INICIO}</style></head>
 <body><div class="pagina">
 
   <div class="placa portada">
     <img class="hero" src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
-    <h1 class="titulo-cromo">${escHtml(NOMBRE_BOT.toUpperCase())}</h1>
-    <div class="led-fila"><span class="led" id="led"></span><span id="estadoTxt" class="grabado">CARGANDO…</span></div>
-    <div><a class="btn btn-vincular" href="/qr">📱 VINCULAR</a></div>
+    <h1 class="titulo-cromo">${escHtml(NOMBRE_BOT)}</h1>
+    <p>Asistente de WhatsApp</p>
+    <div class="estado-chip"><span class="led" id="led"></span><span id="estadoTxt">CARGANDO…</span></div>
+    <div><a class="btn-vincular" href="/qr">Vincular WhatsApp</a></div>
   </div>
 
   <div class="placa">
@@ -2475,41 +2549,44 @@ function paginaInicio() {
 }
 
 function paginaQR() {
-  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(NOMBRE_BOT)} · Vincular WhatsApp</title>${FUENTES_PANEL}
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#0b0d12"><title>${escHtml(NOMBRE_BOT)} · Vincular WhatsApp</title>${FUENTES_PANEL}
 <style>${CSS_METAL}
   body { display: flex; align-items: center; justify-content: center; padding: 20px; }
-  .caja { width: 100%; max-width: 440px; text-align: center; }
-  .caja img.logo { width: 84px; height: 84px; border-radius: 22px; }
-  .caja h1 { font-size: 24px; margin: 10px 0 4px; }
-  .marco { width: 270px; height: 270px; margin: 20px auto 14px; padding: 10px; border-radius: 16px; background: #fff; border: 3px solid #1a1e24; }
+  .caja { width: 100%; max-width: 420px; text-align: center; padding: 28px 22px; }
+  .caja img.logo { width: 72px; height: 72px; border-radius: 18px; }
+  .caja h1 { font-size: 24px; margin: 12px 0 2px; }
+  .caja p { color: var(--tenue); }
+  .marco { width: 264px; height: 264px; margin: 22px auto 14px; padding: 12px; border-radius: 20px; background: #fff; }
   .marco img { width: 100%; height: 100%; display: block; }
-  .estado { font-family: 'Orbitron',sans-serif; font-weight: 700; font-size: 12px; letter-spacing: 2px; margin-bottom: 14px; }
-  ol { text-align: left; margin: 12px auto 18px; max-width: 330px; padding-left: 22px; color: #b9c4d0; line-height: 1.6; }
-  .vacio { padding: 50px 10px; color: #9aa6b3; }
+  .estado-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px; background: var(--card2); border: 1px solid var(--borde); font-size: 11px; font-weight: 600; letter-spacing: .08em; color: var(--tenue); }
+  .led { width: 8px; height: 8px; border-radius: 50%; background: #f5b546; flex: none; }
+  .led.on { background: var(--ok); }
+  ol { text-align: left; margin: 20px auto 20px; max-width: 320px; padding-left: 22px; color: #b3b9c9; line-height: 1.7; font-size: 14px; }
+  .vacio { padding: 50px 10px; color: var(--tenue); }
 </style></head><body>
 <div class="placa caja">
   <img class="logo" src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
-  <h1 class="titulo-cromo">VINCULAR WHATSAPP</h1>
-  <div class="grabado">${escHtml(NOMBRE_BOT)}</div>
+  <h1 class="titulo-cromo">Vincular WhatsApp</h1>
+  <p>${escHtml(NOMBRE_BOT)}</p>
   <div id="marco" class="marco" style="display:none"><img id="qr" alt="QR"></div>
   <div id="vacio" class="vacio">Esperando el código QR…</div>
-  <div id="estado" class="estado grabado">GENERANDO CÓDIGO</div>
+  <div class="estado-chip"><span class="led" id="led"></span><span id="estado">GENERANDO CÓDIGO</span></div>
   <ol><li>Abre WhatsApp en el teléfono del bot.</li><li>Entra a <b>Dispositivos vinculados</b>.</li><li>Toca <b>Vincular un dispositivo</b> y escanea.</li></ol>
-  <a class="btn" href="/">VOLVER</a>
+  <a class="btn" href="/">Volver</a>
 </div>
 <script>
-  var qrActual = '', marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado'), img = document.getElementById('qr');
+  var qrActual = '', marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado'), img = document.getElementById('qr'), led = document.getElementById('led');
   async function revisar() {
     if (document.hidden) return;
     try {
       var d = await (await fetch('/qr-data')).json();
-      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; qrActual = ''; }
-      else if (d.qr) { if (d.qr !== qrActual) { img.src = d.qr; qrActual = d.qr; } marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; }
-      else { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = 'Esperando el código QR…'; est.textContent = 'GENERANDO CÓDIGO'; qrActual = ''; }
+      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; led.className = 'led on'; qrActual = ''; }
+      else if (d.qr) { if (d.qr !== qrActual) { img.src = d.qr; qrActual = d.qr; } marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; led.className = 'led'; }
+      else { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = 'Generando un código nuevo…'; est.textContent = 'GENERANDO CÓDIGO'; led.className = 'led'; qrActual = ''; }
     } catch (e) {}
   }
   document.addEventListener('visibilitychange', revisar);
-  setInterval(revisar, 4000); revisar();
+  setInterval(revisar, 3000); revisar();
 </script></body></html>`;
 }
 
