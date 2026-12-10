@@ -2393,7 +2393,14 @@ async function iniciarBotInterno(gen) {
 
         try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
 
-        if (PATRON_CONTIENE_SHIRLEY.test(textoPersonal) || debeResponderIA(textoPersonal, msg, IDENTIFICADORES_BOT_CACHE)) {
+        // En chats privados la IA responde automáticamente a cualquier mensaje
+        // de texto normal. Los comandos (/, sticker, audio, descargas, etc.) ya
+        // se procesaron arriba y conservan su comportamiento. En grupos no cambia:
+        // allí sigue siendo necesario mencionar a SHIRLEY o llamarla explícitamente.
+        const esLlamadaIA = PATRON_CONTIENE_SHIRLEY.test(textoPersonal)
+          || debeResponderIA(textoPersonal, msg, IDENTIFICADORES_BOT_CACHE);
+        const esTextoPrivadoNormal = textoPersonal.trim().length > 0 && !textoPersonal.trim().startsWith('/');
+        if (esLlamadaIA || esTextoPrivadoNormal) {
           if (!permitir(`ia:${extraerNumero(remitente)}`, 12, 60000)) return;
           const consultaSinMencion = textoPersonal.replace(/(?:^|\s)\/(?:shirley|anzy)\b/gi, ' ').replace(/\s+/g, ' ').trim() || 'Hola';
           // 🔧 En privado la identidad es simplemente el número de quien
@@ -2673,6 +2680,7 @@ function paginaQR() {
 // La clave solo vive en los servidores; nunca se entrega al navegador.
 app.use(express.json({ limit: '16kb' }));
 const sesionesChatWeb = new Map();
+const sesionesBienvenidaWeb = new Set();
 setInterval(() => {
   const limite = Date.now() - 2 * 60 * 60 * 1000;
   for (const [id, sesion] of sesionesChatWeb) if (sesion.actualizado < limite) sesionesChatWeb.delete(id);
@@ -2700,9 +2708,11 @@ app.post('/api/web-chat', async (req, res) => {
       descripcion: sanitizarParaPrompt(p?.description, 220),
       categoria: ['free', 'premium', 'custom'].includes(p?.category) ? p.category : 'free',
       precio: sanitizarParaPrompt(p?.price, 40),
-      demo: sanitizarParaPrompt(p?.demo, 160)
+      demo: sanitizarParaPrompt(p?.demo, 160),
+      portada: sanitizarParaPrompt(p?.cover, 240)
     })).filter(p => p.nombre) : [];
     const canal = sanitizarParaPrompt(req.body?.channelUrl, 240);
+    const grupo = sanitizarParaPrompt(req.body?.groupUrl, 240);
     // El contacto oficial se toma del mismo número configurado para el propietario del bot.
     const numeroAtencion = String(TU_NUMERO || '').replace(/\D/g, '');
     const mensajeAtencion = 'Hola, vengo de ALBERT CODE y necesito ayuda con un producto o servicio.';
@@ -2710,6 +2720,18 @@ app.post('/api/web-chat', async (req, res) => {
       ? `https://wa.me/${numeroAtencion}?text=${encodeURIComponent(mensajeAtencion)}`
       : '';
     const identidadWeb = `web_${sesionId}`;
+    // La bienvenida comercial se muestra SOLO en el chat incrustado de la web.
+    // El endpoint /api/web-chat no es utilizado por las conversaciones normales de WhatsApp.
+    if (!sesionesBienvenidaWeb.has(sesionId)) {
+      sesionesBienvenidaWeb.add(sesionId);
+      if (sesionesBienvenidaWeb.size > 5000) sesionesBienvenidaWeb.delete(sesionesBienvenidaWeb.values().next().value);
+      const enlacesComunidad = [
+        canal ? `📢 Canal oficial: ${canal}` : '📢 Canal oficial: revisa la sección Comunidad de ALBERT CODE.',
+        grupo ? `👥 Grupo de la comunidad: ${grupo}` : '👥 Grupo de la comunidad: el enlace estará disponible en la sección Comunidad.'
+      ].join('\n');
+      const bienvenida = `¡Hola! 💜 Soy SHIRLEY AI, la asistente virtual de ALBERT CODE.\n\n¡Qué gusto tenerte por aquí! Puedo ayudarte a conocer nuestros HTML gratuitos, premium y personalizados, mostrarte sus imágenes y precios publicados, y orientarte sobre nuestros bots de WhatsApp.\n\n${enlacesComunidad}\n\n💳 Contamos con métodos de pago como Yape, PayPal y BBVA. Por seguridad, Alberto confirma los datos e instrucciones de pago cuando se define el producto.\n\n¿Qué te gustaría conocer primero? ✨`;
+      return res.json({ reply: bienvenida, products: [] });
+    }
     const historial = obtenerContextoCorto(identidadWeb);
     const datosCatalogo = productos.length
       ? JSON.stringify(productos)
@@ -2723,7 +2745,10 @@ MODO DE ATENCIÓN WEB DE ALBERT CODE — estas reglas tienen prioridad sobre el 
 - Recomienda productos concretos del catálogo cuando correspondan. Usa exactamente sus nombres, categorías y precios. Si un precio aparece como "Consultar", "A pedido" o vacío, no inventes un importe: indica que se debe consultar.
 - Si un producto no aparece en el catálogo recibido, no afirmes que está disponible. Puedes ofrecer consultar o solicitar un diseño personalizado.
 - Los proyectos HTML GRATUITOS se comparten por el canal oficial de WhatsApp, no se entregan individualmente en este chat. Enlace del canal: ${canal || 'No se ha configurado todavía; indica que el enlace estará en la sección Comunidad de la página.'}
+- Enlace del grupo de la comunidad: ${grupo || 'No configurado; no inventes un enlace.'}
+- Informa que ALBERT CODE acepta Yape, PayPal y BBVA como métodos de pago. No inventes números de cuenta, titulares, códigos QR, enlaces de cobro ni instrucciones: Alberto confirma los datos de pago de forma segura al coordinar la compra.
 - Los proyectos PREMIUM requieren confirmar precio, disponibilidad y entrega; no afirmes que el pago se procesa en la web.
+- Cuando pregunten qué vendes, qué HTML hay, qué productos ofrecen o pidan ver opciones, describe los productos reales del catálogo y sus precios publicados. La interfaz mostrará debajo las tarjetas visuales con portada, nombre, descripción, precio y demo disponibles.
 - ALBERT CODE ofrece páginas HTML interactivas, cartas e invitaciones digitales, diseños personalizados y creación de bots de WhatsApp a medida.
 - Sobre SHIRLEY AI: en WhatsApp puede responder con IA al mencionarla o usando /shirley; incluye utilidades de descarga para TikTok, YouTube, Facebook e Instagram, funciones de grupos, respuestas a mensajes citados y memoria conversacional. Sus comandos de WhatsApp no se ejecutan en este chat web.
 - Para bots personalizados, pregunta qué funciones busca la persona y explica que ALBERT CODE revisará su solicitud. No inventes precios ni plazos.
