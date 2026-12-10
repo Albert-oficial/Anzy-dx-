@@ -2405,20 +2405,25 @@ async function iniciarBotInterno(gen) {
         if (esSaludoInicialPrivado(textoPersonal) && !saludosPrivadosEnviados.has(remitente)) {
           saludosPrivadosEnviados.add(remitente);
           const bienvenidaWhatsApp = `¡Holaaa! 💜 Soy *SHIRLEY AI*, la asistente de *ALBERT CODE*.\n\nAquí encontrarás proyectos HTML gratuitos y premium, diseños personalizados y bots de WhatsApp. ✨\n\n¡Te invito a nuestra comunidad! Elige dónde quieres acompañarnos: 🎀`;
+          // Los templateButtons antiguos dejaron de funcionar en las versiones actuales
+          // de Baileys/WhatsApp. Native Flow CTA necesita los nodos biz/native_flow y bot.
+          // baileys_helper agrega esos nodos para que los botones URL se rendericen en privado.
           const botonesComunidad = [
-            { index: 1, urlButton: { displayText: '📢 Canal de WhatsApp', url: 'https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I' } },
-            { index: 2, urlButton: { displayText: '👥 Grupo de WhatsApp', url: 'https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2' } },
-            { index: 3, urlButton: { displayText: '🎵 TikTok de ALBERT CODE', url: 'https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w' } }
+            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '📢 Canal WhatsApp', url: 'https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I' }) },
+            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '👥 Grupo WhatsApp', url: 'https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2' }) },
+            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '🎵 TikTok ALBERT CODE', url: 'https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w' }) }
           ];
           try {
-            await sock.sendMessage(remitente, {
+            const { sendInteractiveMessage } = require('baileys_helper');
+            await sendInteractiveMessage(sock, remitente, {
               text: bienvenidaWhatsApp,
               footer: 'ALBERT CODE • Diseño, innovación y tecnología 💜',
-              templateButtons: botonesComunidad
+              interactiveButtons: botonesComunidad
             });
           } catch (errorBotones) {
-            // Algunos clientes/versiones de WhatsApp no muestran botones URL; enviar enlaces cortos como alternativa.
-            const bienvenidaAlternativa = `${bienvenidaWhatsApp}\n\n📢 *Canal:* https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I\n👥 *Grupo:* https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2\n🎵 *TikTok:* https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w\n\n💬 ¿Qué te gustaría conocer hoy?`;
+            console.error('❌ No se pudieron enviar los botones interactivos:', errorBotones?.message || errorBotones);
+            // Respaldo: mensaje compacto con enlaces directos, nunca deja al usuario sin acceso.
+            const bienvenidaAlternativa = `${bienvenidaWhatsApp}\n\n📢 *Canal WhatsApp:* https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I\n👥 *Grupo WhatsApp:* https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2\n🎵 *TikTok:* https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w\n\n💬 ¿Qué te gustaría conocer hoy?`;
             await sock.sendMessage(remitente, { text: bienvenidaAlternativa });
           }
           return;
