@@ -90,9 +90,9 @@ function verificarBinarioYtDlp() {
 async function actualizarSistema() {
   console.log('🔄 Buscando actualizaciones de yt-dlp (canal nightly)...');
   return new Promise((resolve) => {
-    exec(`"${RUTA_YTDLP}" --update-to nightly`, (err) => {
+    exec(`"${RUTA_YTDLP}" --update-to nightly`, { timeout: 120000 }, (err) => {
       if (!err) { console.log('✅ yt-dlp actualizado al último nightly'); return resolve(); }
-      exec('pip install --upgrade --pre --break-system-packages yt-dlp', (err2) => {
+      exec('pip install --upgrade --pre --break-system-packages yt-dlp', { timeout: 180000 }, (err2) => {
         if (err2) console.log('⚠️ No se pudo actualizar yt-dlp automáticamente:', err2.message);
         else console.log('✅ yt-dlp actualizado vía pip (pre-release)');
         resolve();
@@ -2069,7 +2069,7 @@ function registrarBienvenidasYDespedidas(sock) {
   });
 }
 
-const estado = { conectado: false, inicio: Date.now(), mensajesRecibidos: 0, mensajesEnviados: 0, ultimoQR: null, intentosReconexion: 0, ultimoError: null };
+const estado = { conectado: false, inicio: Date.now(), mensajesRecibidos: 0, mensajesEnviados: 0, ultimoQR: null, intentosReconexion: 0, ultimoError: null, ultimoCodigo: null, qrContador: 0, ultimoQRHora: 0, socketsCreados: 0, versionWA: null };
 function calcularEsperaReconexion(intentos) { return Math.min(3000 * Math.pow(2, Math.min(intentos, 5)), 60000); }
 
 const almacenMensajes = new Map();
@@ -2104,6 +2104,9 @@ function descifrarRespaldo(buf, clave) {
 function sesionLocalValida() {
   try { const c = JSON.parse(fs.readFileSync(path.join(RUTA_SESION, 'creds.json'), 'utf-8')); return !!(c && c.noiseKey && c.signedIdentityKey); } catch { return false; }
 }
+function sesionRegistrada() {
+  try { const c = JSON.parse(fs.readFileSync(path.join(RUTA_SESION, 'creds.json'), 'utf-8')); return !!(c && (c.registered === true || c.me)); } catch { return false; }
+}
 function empaquetarSesion() {
   const paquete = { v: 1, sesion: {}, datos: {} };
   for (const f of fs.readdirSync(RUTA_SESION)) {
@@ -2123,20 +2126,20 @@ const cabecerasGithub = (aceptar = 'application/vnd.github+json') => ({ 'Authori
 const urlRespaldoGithub = () => `${GITHUB_API_BASE}/repos/${GITHUB_REPO}/contents/${GITHUB_RUTA_SESION.split('/').map(encodeURIComponent).join('/')}`;
 
 async function githubShaRespaldo() {
-  const res = await fetch(`${urlRespaldoGithub()}?ref=${GITHUB_RAMA}`, { headers: cabecerasGithub() });
+  const res = await fetch(`${urlRespaldoGithub()}?ref=${GITHUB_RAMA}`, { headers: cabecerasGithub(), signal: AbortSignal.timeout(20000) });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`GitHub respondió ${res.status}`);
   return (await res.json()).sha || null;
 }
 async function githubLeerRespaldo() {
-  const res = await fetch(`${urlRespaldoGithub()}?ref=${GITHUB_RAMA}`, { headers: cabecerasGithub('application/vnd.github.raw') });
+  const res = await fetch(`${urlRespaldoGithub()}?ref=${GITHUB_RAMA}`, { headers: cabecerasGithub('application/vnd.github.raw'), signal: AbortSignal.timeout(30000) });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`GitHub respondió ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
 
 async function respaldarSesion(forzar = false) {
-  if (!GITHUB_TOKEN || !GITHUB_REPO || respaldoEnCurso || !sesionLocalValida()) return;
+  if (!GITHUB_TOKEN || !GITHUB_REPO || respaldoEnCurso || !sesionRegistrada()) return; // solo se respalda una sesión ya vinculada
   const clave = claveRespaldo(); if (!clave) return;
   respaldoEnCurso = true;
   try {
@@ -2148,7 +2151,7 @@ async function respaldarSesion(forzar = false) {
     }
     for (let intento = 0; intento < 2; intento++) {
       const sha = await githubShaRespaldo();
-      const res = await fetch(urlRespaldoGithub(), { method: 'PUT', headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: `Respaldo de sesión — ${new Date().toISOString()}`, content: cifrarRespaldo(plano, clave).toString('base64'), branch: GITHUB_RAMA, ...(sha ? { sha } : {}) }) });
+      const res = await fetch(urlRespaldoGithub(), { method: 'PUT', signal: AbortSignal.timeout(30000), headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: `Respaldo de sesión — ${new Date().toISOString()}`, content: cifrarRespaldo(plano, clave).toString('base64'), branch: GITHUB_RAMA, ...(sha ? { sha } : {}) }) });
       if (res.ok) { ultimoHashRespaldo = hash; console.log('💾 Sesión de WhatsApp respaldada.'); return; }
       if (res.status !== 409 && res.status !== 422) throw new Error(`GitHub respondió ${res.status}`);
     }
@@ -2183,7 +2186,7 @@ async function descartarSesion() {
   if (!GITHUB_TOKEN || !GITHUB_REPO) return;
   try {
     const sha = await githubShaRespaldo();
-    if (sha) await fetch(urlRespaldoGithub(), { method: 'DELETE', headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'Sesión descartada', sha, branch: GITHUB_RAMA }) });
+    if (sha) await fetch(urlRespaldoGithub(), { method: 'DELETE', signal: AbortSignal.timeout(20000), headers: { ...cabecerasGithub(), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'Sesión descartada', sha, branch: GITHUB_RAMA }) });
   } catch (err) { console.log('⚠️ No se pudo borrar el respaldo:', err.message); }
 }
 
@@ -2236,64 +2239,125 @@ setInterval(async () => {
   } catch (err) { console.log('⚠️ Error en el vigilante de conexión:', err.message); }
 }, 60 * 1000).unref();
 
-// Envoltorio: cualquier error al iniciar (red caída, GitHub, etc.) reintenta en vez de dejar el bot muerto.
-async function iniciarBot() {
-  if (iniciandoBot) return;
-  iniciandoBot = true;
-  try { await iniciarBotInterno(); }
-  catch (err) {
-    console.log('❌ Error iniciando WhatsApp, reintento:', err && err.message);
-    estado.intentosReconexion++; estado.ultimoError = err && err.message;
-    programarReinicio(calcularEsperaReconexion(estado.intentosReconexion));
-  } finally { iniciandoBot = false; }
+// Bitácora corta de la conexión: sale en los logs de Render y en /diagnostico.
+const bitacoraConexion = [];
+function logConexion(texto) {
+  const linea = `${new Date().toISOString().slice(11, 19)} ${texto}`;
+  console.log(`[conexión] ${texto}`);
+  bitacoraConexion.push(linea); if (bitacoraConexion.length > 40) bitacoraConexion.shift();
+}
+// Espera una tarea como máximo "ms": si tarda más, se sigue sin ella (nunca bloquea la conexión).
+function conTiempo(promesa, ms, nombre) {
+  return new Promise(resolve => {
+    const t = setTimeout(() => { logConexion(`${nombre} tardó más de ${Math.round(ms / 1000)} s: sigo sin esperarlo.`); resolve(undefined); }, ms);
+    Promise.resolve(promesa).then(v => { clearTimeout(t); resolve(v); }, err => { clearTimeout(t); logConexion(`${nombre} falló: ${String(err && err.message).slice(0, 120)}`); resolve(undefined); });
+  });
+}
+function faseConexion() {
+  if (estado.conectado) return 'conectada';
+  if (estado.ultimoQR) return 'qr';
+  if (iniciandoBot) return 'iniciando';
+  if (temporizadorReinicio) return 'reintentando';
+  return 'esperando';
 }
 
-async function iniciarBotInterno() {
-  limpiarArchivosTemporalesViejos();
-  // yt-dlp / pip solo se revisan en el primer arranque (antes se repetían en CADA reconexión y la retrasaban minutos)
-  if (!arranquePesadoHecho) { arranquePesadoHecho = true; await verificarBinarioYtDlp(); await actualizarSistema(); }
+// Tareas pesadas (yt-dlp, pip, integrantes en GitHub): van en segundo plano, DESPUÉS de crear la conexión,
+// para que nunca retrasen el QR. Cada una tiene límite de tiempo.
+let tareasSegundoPlanoIniciadas = false;
+function iniciarTareasEnSegundoPlano() {
+  if (tareasSegundoPlanoIniciadas) return; tareasSegundoPlanoIniciadas = true;
+  const t = setTimeout(async () => {
+    try { if (!nubeInicializada) { await conTiempo(inicializarNubeIntegrantes(), 30000, 'Cargar integrantes'); await conTiempo(inicializarNubePropietarios(), 30000, 'Cargar propietarios'); nubeInicializada = true; } } catch (err) { console.log('⚠️ Tareas de GitHub:', err.message); }
+    try { await verificarBinarioYtDlp(); await actualizarSistema(); } catch (err) { console.log('⚠️ Tareas de yt-dlp:', err.message); }
+  }, 15000);
+  if (t.unref) t.unref();
+}
 
-  if (!nubeInicializada) { await inicializarNubeIntegrantes(); await inicializarNubePropietarios(); nubeInicializada = true; }
+// Envoltorio: cualquier error al iniciar (red caída, GitHub, etc.) reintenta en vez de dejar el bot muerto.
+// Si el arranque se cuelga más de 90 s se abandona y se reintenta (antes el vigilante no podía ver ese caso).
+let generacionBot = 0;
+async function iniciarBot() {
+  if (iniciandoBot) return;
+  iniciandoBot = true; const gen = ++generacionBot;
+  const limite = setTimeout(() => {
+    if (iniciandoBot && gen === generacionBot) { logConexion('El arranque de la conexión tardó más de 90 s: lo abandono y reintento.'); generacionBot++; iniciandoBot = false; programarReinicio(1000); }
+  }, 90000);
+  try { await iniciarBotInterno(gen); }
+  catch (err) {
+    logConexion('Error iniciando WhatsApp, reintento: ' + (err && err.message));
+    if (gen === generacionBot) { estado.intentosReconexion++; estado.ultimoError = err && err.message; programarReinicio(calcularEsperaReconexion(estado.intentosReconexion)); }
+  } finally { clearTimeout(limite); if (gen === generacionBot) iniciandoBot = false; }
+}
+
+async function iniciarBotInterno(gen) {
+  limpiarArchivosTemporalesViejos();
+  const vigente = () => gen === generacionBot;
+  logConexion(`Iniciando conexión con WhatsApp (intento ${estado.intentosReconexion + 1}).`);
 
   repararCredsSiHaceFalta();
-  await restaurarSesionSiHaceFalta();
-  if (sockActivo) { try { sockActivo.end(undefined); } catch {} } // se cierra el socket anterior para no dejar conexiones duplicadas
+  await conTiempo(restaurarSesionSiHaceFalta(), 30000, 'Restaurar la sesión desde GitHub');
+  if (!vigente()) return;
+  // El socket anterior se descarta ANTES de cerrarlo: así sus eventos de cierre ya no disparan reconexiones.
+  const anterior = sockActivo; sockActivo = null;
+  if (anterior) { try { anterior.end(undefined); } catch {} }
   const { state, saveCreds } = await useMultiFileAuthState(RUTA_SESION);
+  if (!vigente()) return;
   let version;
-  try { ({ version } = await fetchLatestBaileysVersion()); } catch (err) { console.log('⚠️ No pude consultar la versión de WhatsApp, uso la incluida:', err.message); }
+  const info = await conTiempo(fetchLatestBaileysVersion(), 10000, 'Consultar la versión de WhatsApp Web');
+  if (info && info.version) { version = info.version; estado.versionWA = version.join('.'); if (info.isLatest === false || info.error) logConexion(`Versión de WhatsApp Web: ${estado.versionWA} (no se pudo confirmar la última${info.error ? ': ' + String(info.error.message || info.error).slice(0, 80) : ''}).`); else logConexion(`Versión de WhatsApp Web: ${estado.versionWA}.`); }
+  else logConexion('Uso la versión de WhatsApp incluida en Baileys (si aparece el código 405, actualiza @whiskeysockets/baileys).');
+  if (!vigente()) return;
 
   const sock = makeWASocket({ auth: state, version, printQRInTerminal: false, browser: [NOMBRE_BOT, 'Chrome', '2.0.0'], syncFullHistory: false, markOnlineOnConnect: true, keepAliveIntervalMs: 25000, connectTimeoutMs: 60000, defaultQueryTimeoutMs: 60000, getMessage: async (key) => almacenMensajes.get(key.id) || undefined, logger: pino({ level: 'error' }) });
 
-  sockActivo = sock;
+  sockActivo = sock; estado.socketsCreados++;
+  logConexion(`Socket de WhatsApp creado (#${estado.socketsCreados}). Sesión: ${sesionRegistrada() ? 'ya vinculada' : 'nueva, esperando QR'}.`);
+  iniciarTareasEnSegundoPlano();
   sock.ev.on('creds.update', async () => { try { await saveCreds(); guardarCopiaCreds(); } catch (err) { console.log('⚠️ Error guardando credenciales:', err.message); } programarRespaldo(30000); });
   registrarBienvenidasYDespedidas(sock);
 
   sock.ev.on('connection.update', async (update) => {
-    const { connection, qr, lastDisconnect } = update;
-    if (qr) { estado.ultimoQR = await QRCode.toDataURL(qr); qrcodeTerminal.generate(qr, { small: true }); }
-    if (connection === 'open') { estado.conectado = true; estado.intentosReconexion = 0; conflictosSesion = 0; reiniciosVigilante = 0; programarRespaldo(20000); estado.ultimoQR = null; IDENTIFICADORES_BOT_CACHE = obtenerIdentificadoresBot(sock); console.log('\n✅ BOT CONECTADO Y LISTO ✅'); }
-    if (connection === 'close') {
-      estado.conectado = false; estado.ultimoQR = null;
-      const motivo = lastDisconnect?.error?.output?.statusCode;
-      estado.ultimoError = lastDisconnect?.error?.message || 'Desconocido';
-      if (SESIONES_MUERTAS.includes(motivo)) {
-        console.log('❌ WhatsApp cerró la sesión (o está dañada). La descarto y genero un QR nuevo para vincular.');
-        estado.ultimoQR = null; await descartarSesion(); programarReinicio(3000); return;
+    if (sock !== sockActivo) return; // evento de un socket viejo ya reemplazado: se ignora (antes provocaba reinicios en cadena)
+    try {
+      const { connection, qr, lastDisconnect } = update;
+      if (connection && connection !== 'close' && connection !== 'open') logConexion(`Estado: ${connection}.`);
+      if (qr) {
+        estado.qrContador++; estado.ultimoQRHora = Date.now();
+        logConexion(`WhatsApp entregó el código QR #${estado.qrContador}.`);
+        try { estado.ultimoQR = await QRCode.toDataURL(qr, { width: 320, margin: 2, errorCorrectionLevel: 'M' }); }
+        catch (err) {
+          logConexion('QRCode.toDataURL falló (' + err.message + '). Pruebo con SVG.');
+          try { estado.ultimoQR = 'data:image/svg+xml;base64,' + Buffer.from(await QRCode.toString(qr, { type: 'svg', margin: 2 })).toString('base64'); }
+          catch (err2) { logConexion('También falló el QR en SVG: ' + err2.message); }
+        }
+        try { qrcodeTerminal.generate(qr, { small: true }); } catch {}
       }
-      if (motivo === DisconnectReason.restartRequired) { programarReinicio(1500); return; }
-      if (motivo === DisconnectReason.connectionReplaced) {
-        // Otra instancia usa la misma sesión (por ejemplo, el despliegue anterior de Render). Reconectar sin pausa las pelea entre sí.
-        conflictosSesion++;
-        const espera = conflictosSesion > 3 ? 10 * 60 * 1000 : 2 * 60 * 1000; // nunca se rinde: sigue intentando más despacio
-        console.log(`⚠️ Sesión abierta en otro lugar (¿dos bots a la vez?). Reintento en ${espera / 60000} min.`); programarReinicio(espera); return;
+      if (connection === 'open') { estado.conectado = true; estado.intentosReconexion = 0; conflictosSesion = 0; reiniciosVigilante = 0; estado.ultimoCodigo = null; programarRespaldo(20000); estado.ultimoQR = null; IDENTIFICADORES_BOT_CACHE = obtenerIdentificadoresBot(sock); logConexion('Conectada a WhatsApp.'); console.log('\n✅ BOT CONECTADO Y LISTO ✅'); }
+      if (connection === 'close') {
+        estado.conectado = false; estado.ultimoQR = null;
+        const motivo = lastDisconnect?.error?.output?.statusCode;
+        estado.ultimoError = lastDisconnect?.error?.message || 'Desconocido'; estado.ultimoCodigo = motivo || null;
+        logConexion(`Conexión cerrada. Código: ${motivo ?? 'sin código'}. Motivo: ${String(estado.ultimoError).slice(0, 120)}`);
+        if (SESIONES_MUERTAS.includes(motivo)) {
+          logConexion('WhatsApp cerró la sesión (o está dañada). La descarto y genero un QR nuevo para vincular.');
+          await descartarSesion(); programarReinicio(3000); return;
+        }
+        if (motivo === DisconnectReason.restartRequired) { programarReinicio(1500); return; }
+        if (motivo === DisconnectReason.connectionReplaced) {
+          // Otra instancia usa la misma sesión (por ejemplo, el despliegue anterior de Render). Reconectar sin pausa las pelea entre sí.
+          conflictosSesion++;
+          const espera = [45000, 120000, 300000, 600000][Math.min(conflictosSesion - 1, 3)]; // nunca se rinde: sigue intentando cada vez más despacio
+          logConexion(`Sesión abierta en otro lugar (¿dos bots a la vez?). Reintento en ${Math.round(espera / 1000)} s.`); programarReinicio(espera); return;
+        }
+        if (motivo === DisconnectReason.timedOut) {
+          // El QR expiró sin que lo escanearan (o la red tardó): se genera otro enseguida.
+          estado.intentosReconexion++; programarReinicio(Math.min(2500 * estado.intentosReconexion, 15000)); return;
+        }
+        if (motivo === 405) logConexion('WhatsApp rechazó la versión (405): suele indicar un Baileys desactualizado. Actualiza @whiskeysockets/baileys en package.json.');
+        estado.intentosReconexion++;
+        programarReinicio(calcularEsperaReconexion(estado.intentosReconexion));
       }
-      if (motivo === DisconnectReason.timedOut) {
-        // El QR expiró sin que lo escanearan (o la red tardó): se genera otro enseguida.
-        estado.intentosReconexion++; programarReinicio(Math.min(2500 * estado.intentosReconexion, 15000)); return;
-      }
-      estado.intentosReconexion++;
-      programarReinicio(calcularEsperaReconexion(estado.intentosReconexion));
-    }
+    } catch (err) { logConexion('Error procesando connection.update: ' + (err && err.message)); }
   });
 
   sock.ev.on('messages.upsert', async m => {
@@ -2563,6 +2627,7 @@ function paginaQR() {
   .led.on { background: var(--ok); }
   ol { text-align: left; margin: 20px auto 20px; max-width: 320px; padding-left: 22px; color: #b3b9c9; line-height: 1.7; font-size: 14px; }
   .vacio { padding: 50px 10px; color: var(--tenue); }
+  button.btn { font-family: inherit; }
 </style></head><body>
 <div class="placa caja">
   <img class="logo" src="/logo.svg" alt="${escHtml(NOMBRE_BOT)}">
@@ -2571,20 +2636,34 @@ function paginaQR() {
   <div id="marco" class="marco" style="display:none"><img id="qr" alt="QR"></div>
   <div id="vacio" class="vacio">Esperando el código QR…</div>
   <div class="estado-chip"><span class="led" id="led"></span><span id="estado">GENERANDO CÓDIGO</span></div>
+  <p id="detalle" style="margin-top:10px;font-size:12px;min-height:18px"></p>
+  <div style="margin-top:8px"><button id="nuevo" class="btn" style="display:none">Generar QR nuevo</button></div>
   <ol><li>Abre WhatsApp en el teléfono del bot.</li><li>Entra a <b>Dispositivos vinculados</b>.</li><li>Toca <b>Vincular un dispositivo</b> y escanea.</li></ol>
   <a class="btn" href="/">Volver</a>
 </div>
 <script>
-  var qrActual = '', marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado'), img = document.getElementById('qr'), led = document.getElementById('led');
+  var qrActual = '', sinQrDesde = Date.now(), marco = document.getElementById('marco'), vacio = document.getElementById('vacio'), est = document.getElementById('estado'), img = document.getElementById('qr'), led = document.getElementById('led'), detalle = document.getElementById('detalle'), nuevo = document.getElementById('nuevo');
+  var TEXTOS = { iniciando: 'Iniciando la conexión con WhatsApp…', reintentando: 'Reconectando con WhatsApp…', esperando: 'Generando un código nuevo…' };
   async function revisar() {
     if (document.hidden) return;
     try {
-      var d = await (await fetch('/qr-data')).json();
-      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; led.className = 'led on'; qrActual = ''; }
-      else if (d.qr) { if (d.qr !== qrActual) { img.src = d.qr; qrActual = d.qr; } marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; led.className = 'led'; }
-      else { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = 'Generando un código nuevo…'; est.textContent = 'GENERANDO CÓDIGO'; led.className = 'led'; qrActual = ''; }
+      var r = await fetch('/qr-data');
+      if (!r.ok) { detalle.textContent = 'Reintentando… (' + r.status + ')'; return; }
+      var d = await r.json();
+      if (d.conectado) { marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = '✅ WhatsApp ya está vinculado'; est.textContent = 'CONECTADA'; led.className = 'led on'; qrActual = ''; detalle.textContent = ''; nuevo.style.display = 'none'; sinQrDesde = Date.now(); }
+      else if (d.qr) { if (d.qr !== qrActual) { img.src = d.qr; qrActual = d.qr; } marco.style.display = 'block'; vacio.style.display = 'none'; est.textContent = 'ESCANEA EL CÓDIGO · SE RENUEVA SOLO'; led.className = 'led'; detalle.textContent = ''; nuevo.style.display = 'none'; sinQrDesde = Date.now(); }
+      else {
+        marco.style.display = 'none'; vacio.style.display = 'block'; vacio.textContent = TEXTOS[d.fase] || TEXTOS.esperando; est.textContent = 'GENERANDO CÓDIGO'; led.className = 'led'; qrActual = '';
+        detalle.textContent = d.codigo ? 'Último aviso de WhatsApp: código ' + d.codigo + (d.intentos ? ' · intento ' + d.intentos : '') : '';
+        nuevo.style.display = (Date.now() - sinQrDesde > 25000) ? 'inline-block' : 'none';
+      }
     } catch (e) {}
   }
+  nuevo.addEventListener('click', async function () {
+    nuevo.disabled = true; nuevo.textContent = 'Generando…';
+    try { await fetch('/qr-reiniciar', { method: 'POST', headers: { 'X-Requested-With': 'fetch' } }); } catch (e) {}
+    sinQrDesde = Date.now(); setTimeout(function () { nuevo.disabled = false; nuevo.textContent = 'Generar QR nuevo'; }, 4000); revisar();
+  });
   document.addEventListener('visibilitychange', revisar);
   setInterval(revisar, 3000); revisar();
 </script></body></html>`;
@@ -2596,8 +2675,24 @@ app.get('/logo.svg', (req, res) => { res.setHeader('Cache-Control', 'public, max
 app.get('/status', (req, res) => res.json({ conectado: estado.conectado, uptimeSegundos: Math.floor((Date.now() - estado.inicio) / 1000), version: VERSION_BOT }));
 // El QR solo existe mientras WhatsApp NO está vinculado; al vincular desaparece.
 app.get('/qr-data', (req, res) => {
-  if (!permitir(`qr:${req.ip}`, 60, 60000)) return res.status(429).json({ error: 'demasiadas consultas' });
-  res.json({ conectado: estado.conectado, qr: estado.conectado ? null : (estado.ultimoQR || null) });
+  if (!permitir(`qr:${req.ip}`, 240, 60000)) return res.status(429).json({ error: 'demasiadas consultas' });
+  res.json({ conectado: estado.conectado, qr: estado.conectado ? null : (estado.ultimoQR || null), fase: faseConexion(), codigo: estado.ultimoCodigo, intentos: estado.intentosReconexion });
+});
+// Estado técnico (sin datos sensibles) para diagnosticar desde el navegador o pegarlo al pedir ayuda.
+app.get('/diagnostico', (req, res) => {
+  if (!permitir(`diag:${req.ip}`, 60, 60000)) return res.status(429).json({ error: 'demasiadas consultas' });
+  res.json({ fase: faseConexion(), conectado: estado.conectado, uptimeSegundos: Math.floor((Date.now() - estado.inicio) / 1000), version: VERSION_BOT, versionWhatsApp: estado.versionWA, socketsCreados: estado.socketsCreados, qrGenerados: estado.qrContador, hayQR: !!estado.ultimoQR, edadQRSegundos: estado.ultimoQRHora ? Math.round((Date.now() - estado.ultimoQRHora) / 1000) : null, ultimoCodigo: estado.ultimoCodigo, ultimoMotivo: estado.ultimoError ? String(estado.ultimoError).slice(0, 160) : null, intentosReconexion: estado.intentosReconexion, sesionVinculada: sesionRegistrada(), respaldoConfigurado: !!(GITHUB_TOKEN && GITHUB_REPO), bitacora: bitacoraConexion.slice(-25) });
+});
+// Fuerza un QR nuevo cuando el bot está desconectado y atascado (solo funciona si NO está conectado).
+app.post('/qr-reiniciar', async (req, res) => {
+  const origen = req.headers.origin; try { if (origen && new URL(origen).host !== req.headers.host) return res.status(403).json({ error: 'origen no permitido' }); } catch { return res.status(403).json({ error: 'origen no permitido' }); }
+  if (req.headers['x-requested-with'] !== 'fetch') return res.status(403).json({ error: 'solicitud no válida' });
+  if (estado.conectado) return res.status(409).json({ error: 'el bot ya está conectado' });
+  if (!permitir('qr-reiniciar', 6, 10 * 60 * 1000)) return res.status(429).json({ error: 'espera unos minutos' });
+  logConexion('Se pidió un QR nuevo desde la página: descarto la sesión y reinicio la conexión.');
+  generacionBot++; iniciandoBot = false; estado.ultimoQR = null; estado.intentosReconexion = 0;
+  await descartarSesion(); programarReinicio(300);
+  res.json({ ok: true });
 });
 app.get('/qr', (req, res) => res.send(paginaQR()));
 app.get('/', (req, res) => res.send(paginaInicio()));
