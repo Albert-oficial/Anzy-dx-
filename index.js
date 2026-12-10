@@ -2051,6 +2051,13 @@ async function procesarMensajeGrupo(sock, msg, identificadoresBot) {
     aprenderDelMensaje(identidadModo, consultaSinMencion);
   } catch (err) { console.log('❌ Error IA:', err.message); await sock.sendMessage(jidGrupo, { text: mensajeEsperaAleatorio() }); }
 }
+// Saludos ya atendidos durante esta ejecución: evita repetir el bloque de enlaces.
+const saludosPrivadosEnviados = new Set();
+function esSaludoInicialPrivado(texto) {
+  const t = String(texto || '').trim().toLowerCase();
+  return /^(?:hola|holi|holaa+|buenas(?: tardes| noches| días)?|buenos días|buen día|hey|hi|hello|qué tal|que tal|saludos)(?:[!¡,.\s].*)?$/.test(t);
+}
+
 function registrarBienvenidasYDespedidas(sock) {
   sock.ev.on('group-participants.update', async (evento) => {
     const { id: jidGrupo, participants, action, author } = evento;
@@ -2392,6 +2399,15 @@ async function iniciarBotInterno(gen) {
 
 
         try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
+
+        // Bienvenida social SOLO para WhatsApp privado. No se aplica al chat web.
+        // Se envía una vez por conversación cuando la persona inicia con un saludo.
+        if (esSaludoInicialPrivado(textoPersonal) && !saludosPrivadosEnviados.has(remitente)) {
+          saludosPrivadosEnviados.add(remitente);
+          const bienvenidaWhatsApp = `¡Holaaa! 💜✨ ¡Qué alegría tenerte por aquí!\n\nSoy *SHIRLEY AI*, la asistente de ALBERT CODE. Te comparto nuestras comunidades para que no te pierdas las novedades, proyectos y contenido: 🎀\n\n📢 *CANAL OFICIAL DE WHATSAPP*\nRecibe novedades, publicaciones y proyectos.\nhttps://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I\n\n👥 *GRUPO DE WHATSAPP*\nÚnete para compartir, conversar y estar al tanto de la comunidad.\nhttps://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2\n\n🎵 *TIKTOK*\nSíguenos para ver videos y contenido de ALBERT CODE.\nhttps://www.tiktok.com/@alberto.drak?_r=1&_d=f334m7d7elf6j5&sec_uid=MS4wLjABAAAA0VAMHJH5L31KhM_l3BCgPAoeF2XaKI2AOayiEZz-r0ySHYHV8D7Pjw_-Zri7uMP8&share_author_id=7327067002136527878&sharer_language=es&source=h5_m&u_code=ec7m0hh7d37mm3&timestamp=1796929707&user_id=7327067002136527878&sec_user_id=MS4wLjABAAAA0VAMHJH5L31KhM_l3BCgPAoeF2XaKI2AOayiEZz-r0ySHYHV8D7Pjw_-Zri7uMP8&item_author_type=1&utm_source=copy&utm_campaign=client_share&utm_medium=android&share_iid=7644097678964819720&share_link_id=cc3aaaff-ea04-47b7-acb1-6920c829e6dc&share_app_id=1233&ugbiz_name=ACCOUNT&ug_btm=b8727%2Cb7360&social_share_type=5&enable_checksum=1\n\n💻 En ALBERT CODE encontrarás proyectos HTML gratuitos, diseños premium y personalizados, además de bots de WhatsApp.\n\n💬 ¡Y claro! También puedes escribirme tus preguntas por aquí. ¿Qué te gustaría conocer hoy? 💜`;
+          await sock.sendMessage(remitente, { text: bienvenidaWhatsApp });
+          return;
+        }
 
         // En chats privados la IA responde automáticamente a cualquier mensaje
         // de texto normal. Los comandos (/, sticker, audio, descargas, etc.) ya
