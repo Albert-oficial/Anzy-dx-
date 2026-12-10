@@ -2395,37 +2395,34 @@ async function iniciarBotInterno(gen) {
         if (PATRON_COMANDO_FACEBOOK.test(textoPersonal)) { const m = textoPersonal.match(PATRON_COMANDO_FACEBOOK); await manejarComandoFacebook(sock, remitente, m[1], 'video'); return; }
         if (PATRON_COMANDO_INSTAGRAM.test(textoPersonal)) { const m = textoPersonal.match(PATRON_COMANDO_INSTAGRAM); await manejarComandoInstagram(sock, remitente, m[1]); return; }
 
-        if (await manejarComandosClanUniversal(sock, remitente, remitente, textoPersonal, [], msg)) return;
-
-
-        // Bienvenida social SOLO para WhatsApp privado. No se aplica al chat web.
-        // Se envía una vez por conversación cuando la persona inicia con un saludo.
+        // Bienvenida social SOLO para WhatsApp privado. Debe ejecutarse ANTES
+        // de los manejadores generales para que "Hola" no sea consumido por la IA.
         if (esSaludoInicialPrivado(textoPersonal) && !saludosPrivadosEnviados.has(remitente)) {
-          saludosPrivadosEnviados.add(remitente);
-          const bienvenidaWhatsApp = `¡Holaaa! 💜 Soy *SHIRLEY AI*, la asistente de *ALBERT CODE*.\n\nAquí encontrarás proyectos HTML gratuitos y premium, diseños personalizados y bots de WhatsApp. ✨\n\n¡Te invito a nuestra comunidad! Elige dónde quieres acompañarnos: 🎀`;
-          // Los templateButtons antiguos dejaron de funcionar en las versiones actuales
-          // de Baileys/WhatsApp. Native Flow CTA necesita los nodos biz/native_flow y bot.
-          // baileys_helper agrega esos nodos para que los botones URL se rendericen en privado.
-          const botonesComunidad = [
-            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '📢 Canal WhatsApp', url: 'https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I' }) },
-            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '👥 Grupo WhatsApp', url: 'https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2' }) },
-            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '🎵 TikTok ALBERT CODE', url: 'https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w' }) }
-          ];
+          const bienvenidaWhatsApp = `¡Holaaa! 💜 Soy *SHIRLEY AI*, la asistente de *ALBERT CODE*.\n\nAquí encontrarás proyectos HTML gratuitos y premium, diseños personalizados y bots de WhatsApp. ✨\n\n¡Únete a nuestra comunidad! Elige dónde quieres acompañarnos:`;
           try {
-            const { sendInteractiveMessage } = require('baileys_helper');
-            await sendInteractiveMessage(sock, remitente, {
+            // baileys-buttons genera el envoltorio nativo que Baileys no añade
+            // por sí solo: viewOnceMessage, messageContextInfo y nodos biz/bot.
+            const { sendInteractive, ctaUrl } = require('baileys-buttons');
+            await sendInteractive(sock, remitente, {
               text: bienvenidaWhatsApp,
               footer: 'ALBERT CODE • Diseño, innovación y tecnología 💜',
-              interactiveButtons: botonesComunidad
+              buttons: [
+                ctaUrl('📢 Canal de WhatsApp', 'https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I'),
+                ctaUrl('👥 Grupo de WhatsApp', 'https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2'),
+                ctaUrl('🎵 TikTok de ALBERT CODE', 'https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w')
+              ]
             });
+            saludosPrivadosEnviados.add(remitente);
           } catch (errorBotones) {
-            console.error('❌ No se pudieron enviar los botones interactivos:', errorBotones?.message || errorBotones);
-            // Respaldo: mensaje compacto con enlaces directos, nunca deja al usuario sin acceso.
-            const bienvenidaAlternativa = `${bienvenidaWhatsApp}\n\n📢 *Canal WhatsApp:* https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I\n👥 *Grupo WhatsApp:* https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2\n🎵 *TikTok:* https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w\n\n💬 ¿Qué te gustaría conocer hoy?`;
-            await sock.sendMessage(remitente, { text: bienvenidaAlternativa });
+            console.error('❌ Error enviando Native Flow de bienvenida:', errorBotones?.stack || errorBotones);
+            // Fallback explícito para no perder el saludo si WhatsApp rechaza el formato.
+            await sock.sendMessage(remitente, { text: `${bienvenidaWhatsApp}\n\n📢 Canal: https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I\n👥 Grupo: https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2\n🎵 TikTok: https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w` });
+            saludosPrivadosEnviados.add(remitente);
           }
           return;
         }
+
+        if (await manejarComandosClanUniversal(sock, remitente, remitente, textoPersonal, [], msg)) return;
 
 
         try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
