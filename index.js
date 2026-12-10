@@ -2398,8 +2398,6 @@ async function iniciarBotInterno(gen) {
         if (await manejarComandosClanUniversal(sock, remitente, remitente, textoPersonal, [], msg)) return;
 
 
-        try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
-
         // Bienvenida social SOLO para WhatsApp privado. No se aplica al chat web.
         // Se envía una vez por conversación cuando la persona inicia con un saludo.
         if (esSaludoInicialPrivado(textoPersonal) && !saludosPrivadosEnviados.has(remitente)) {
@@ -2428,6 +2426,10 @@ async function iniciarBotInterno(gen) {
           }
           return;
         }
+
+
+        try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
+
 
         // En chats privados la IA responde automáticamente a cualquier mensaje
         // de texto normal. Los comandos (/, sticker, audio, descargas, etc.) ya
