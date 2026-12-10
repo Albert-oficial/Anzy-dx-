@@ -2385,6 +2385,45 @@ async function iniciarBotInterno(gen) {
 
         if (!textoPersonal) return;
 
+        // Bienvenida inicial privada: texto simple, sin botones ni dependencias externas.
+        // Se marca como enviada únicamente después de que WhatsApp confirme el envío.
+        if (esSaludoInicialPrivado(textoPersonal) && !saludosPrivadosEnviados.has(remitente)) {
+          const bienvenidaWhatsApp = `💜 ¡Holaaa! ¡Qué alegría tenerte por aquí!
+
+Soy *SHIRLEY AI*, la asistente virtual de *ALBERT CODE*. ✨
+
+🚀 Aquí encontrarás:
+🌸 Proyectos HTML gratuitos y premium.
+💻 Diseños web personalizados.
+🤖 Bots de WhatsApp a medida.
+🎨 Creaciones digitales y mucho más.
+
+🌐 *¡Únete a nuestra comunidad!*
+
+📢 *CANAL OFICIAL DE WHATSAPP*
+https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I
+
+👥 *GRUPO OFICIAL*
+https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0
+
+🎵 *SÍGUENOS EN TIKTOK*
+https://www.tiktok.com/@alberto.drak
+
+━━━━━━━━━━━━━━
+
+💜 ¿Por dónde te gustaría comenzar?
+
+Si tienes alguna idea, buscas un diseño o quieres adquirir uno de nuestros proyectos, ¡cuéntame! Estoy aquí para ayudarte. 🌷`;
+          try {
+            await sock.sendMessage(remitente, { text: bienvenidaWhatsApp });
+            saludosPrivadosEnviados.add(remitente);
+            console.log(`[BIENVENIDA] Enviada correctamente a ${remitente}`);
+          } catch (errorBienvenida) {
+            console.error(`[BIENVENIDA] Error enviando a ${remitente}:`, errorBienvenida?.message || errorBienvenida);
+          }
+          return;
+        }
+
         if (/^\/comando\s+(?:shirley|anzy)$/i.test(textoPersonal)) { await sock.sendMessage(remitente, { text: TEXTO_AYUDA }); return; }
         if (PATRON_COMANDO_STICKER.test(textoPersonal)) { await manejarComandoSticker(sock, remitente, msg, remitente); return; }
         if (PATRON_COMANDO_AUDIO.test(textoPersonal)) { await manejarComandoAudio(sock, remitente, msg, remitente); return; }
@@ -2395,43 +2434,10 @@ async function iniciarBotInterno(gen) {
         if (PATRON_COMANDO_FACEBOOK.test(textoPersonal)) { const m = textoPersonal.match(PATRON_COMANDO_FACEBOOK); await manejarComandoFacebook(sock, remitente, m[1], 'video'); return; }
         if (PATRON_COMANDO_INSTAGRAM.test(textoPersonal)) { const m = textoPersonal.match(PATRON_COMANDO_INSTAGRAM); await manejarComandoInstagram(sock, remitente, m[1]); return; }
 
-        // PRIORIDAD: saludo social antes de los manejadores generales.
-        // Algunos manejadores generales interceptan "Hola" y envían directamente la IA,
-        // por eso el bloque debe ejecutarse antes que manejarComandosGenerales().
-        if (esSaludoInicialPrivado(textoPersonal) && !saludosPrivadosEnviados.has(remitente)) {
-          const bienvenidaWhatsApp = `¡Holaaa! 💜 Soy *SHIRLEY AI*, la asistente de *ALBERT CODE*.\n\nAquí encontrarás proyectos HTML gratuitos y premium, diseños personalizados y bots de WhatsApp. ✨\n\n¡Únete a nuestra comunidad! Elige dónde quieres encontrarnos:`;
-          const botonesComunidad = [
-            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '📢 Canal WhatsApp', url: 'https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I' }) },
-            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '👥 Grupo WhatsApp', url: 'https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2' }) },
-            { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: '🎵 TikTok ALBERT CODE', url: 'https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w' }) }
-          ];
-          try {
-            // baileys_helper crea el Native Flow y añade los nodos binarios requeridos
-            // por WhatsApp (biz/native_flow y bot en chats privados).
-            const { sendInteractiveMessage } = require('baileys_helper');
-            if (typeof sendInteractiveMessage !== 'function') {
-              throw new Error('baileys_helper no exporta sendInteractiveMessage; revisa la versión instalada.');
-            }
-            await sendInteractiveMessage(sock, remitente, {
-              text: bienvenidaWhatsApp,
-              footer: 'ALBERT CODE • Diseño, innovación y tecnología 💜',
-              interactiveButtons: botonesComunidad
-            });
-            saludosPrivadosEnviados.add(remitente);
-            console.log(`✅ Bienvenida interactiva enviada a ${remitente}`);
-          } catch (errorBotones) {
-            console.error('❌ Falló el envío Native Flow de bienvenida:', errorBotones?.stack || errorBotones);
-            const bienvenidaAlternativa = `${bienvenidaWhatsApp}\n\n📢 *Canal WhatsApp:* https://whatsapp.com/channel/0029Vb70AoI17EmulAs9Lp3I\n👥 *Grupo WhatsApp:* https://chat.whatsapp.com/JUTbzqEtGb6DjTBSk9ZPI0?s=cl&p=a&iam=2\n🎵 *TikTok:* https://www.tiktok.com/@alberto.drak?_r=1&_t=ZS-9C7PI6Jkc5w`;
-            await sock.sendMessage(remitente, { text: bienvenidaAlternativa });
-            saludosPrivadosEnviados.add(remitente);
-          }
-          return;
-        }
-
         if (await manejarComandosClanUniversal(sock, remitente, remitente, textoPersonal, [], msg)) return;
 
-        try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
 
+        try { const manejado = await manejarComandosGenerales(sock, remitente, remitente, textoPersonal, [], false, remitente); if (manejado) return; } catch (err) { return; }
 
         // En chats privados la IA responde automáticamente a cualquier mensaje
         // de texto normal. Los comandos (/, sticker, audio, descargas, etc.) ya
